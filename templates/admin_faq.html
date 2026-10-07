@@ -194,6 +194,25 @@
       gap:12px;
     }
 
+    .search-form{
+      display:grid;
+      grid-template-columns:minmax(0, 1fr) auto auto;
+      gap:8px;
+      align-items:center;
+      margin-bottom:14px;
+    }
+
+    .search-form input{
+      min-height:42px;
+    }
+
+    .search-result{
+      color:var(--muted);
+      font-size:11px;
+      line-height:1.8;
+      margin:-4px 0 14px;
+    }
+
     details{
       background:#10151e;
       border:1px solid rgba(255,255,255,0.07);
@@ -262,6 +281,8 @@
       body{ padding:12px; }
       .topbar{ flex-direction:column; }
       .form-grid{ grid-template-columns:1fr; }
+      .search-form{ grid-template-columns:1fr 1fr; }
+      .search-form input{ grid-column:1 / -1; }
       .top-actions{ width:100%; }
       .btn-link{ flex:1; }
     }
@@ -344,6 +365,26 @@
     <section class="section">
       <h2>لیست پاسخ‌های پایگاه دانش</h2>
 
+      <form class="search-form" method="get" action="{{ url_for('admin_faq') }}">
+        <input
+          type="search"
+          name="q"
+          value="{{ faq_search_query }}"
+          placeholder="جست‌وجو در سؤال، پاسخ، دسته یا کلیدواژه..."
+          aria-label="جست‌وجوی FAQ"
+        >
+        <button class="btn-primary" type="submit">جست‌وجو</button>
+        {% if faq_search_query %}
+          <a class="btn-secondary" href="{{ url_for('admin_faq') }}">پاک کردن</a>
+        {% endif %}
+      </form>
+
+      {% if faq_search_query %}
+        <div class="search-result">
+          {{ faq_items|length }} نتیجه برای «{{ faq_search_query }}» پیدا شد.
+        </div>
+      {% endif %}
+
       {% if faq_items %}
         <div class="faq-list">
           {% for item in faq_items %}
@@ -411,7 +452,11 @@
         </div>
       {% else %}
         <div class="empty">
-          هنوز FAQ ثبت نشده است.
+          {% if faq_search_query %}
+            FAQ مطابق جست‌وجوی شما پیدا نشد.
+          {% else %}
+            هنوز FAQ ثبت نشده است.
+          {% endif %}
         </div>
       {% endif %}
     </section>

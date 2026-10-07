@@ -2546,8 +2546,21 @@ def admin_faq():
         if row:
             source_question = row["question"] or ""
 
-    faq_items = db_fetchall(
+    faq_search_query = str(request.args.get("q", "")).strip()[:200]
+    faq_search_clause = ""
+    faq_search_params: Dict[str, Any] = {}
+    if faq_search_query:
+        faq_search_clause = """
+        WHERE
+            question LIKE :faq_search_term
+            OR answer LIKE :faq_search_term
+            OR category LIKE :faq_search_term
+            OR keywords_text LIKE :faq_search_term
         """
+        faq_search_params["faq_search_term"] = f"%{faq_search_query}%"
+
+    faq_items = db_fetchall(
+        f"""
         SELECT TOP 500
             id,
             question,
@@ -2559,13 +2572,16 @@ def admin_faq():
             created_at,
             updated_at
         FROM dbo.knowledge_base
+        {faq_search_clause}
         ORDER BY is_active DESC, updated_at DESC, id DESC
-        """
+        """,
+        faq_search_params,
     )
 
     return render_template(
         "admin_faq.html",
         faq_items=faq_items,
+        faq_search_query=faq_search_query,
         source_unanswered_id=source_unanswered_id,
         source_question=source_question,
     )
