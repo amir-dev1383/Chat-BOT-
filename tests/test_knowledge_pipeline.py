@@ -215,6 +215,43 @@ class RetrieverTests(unittest.TestCase):
             {"ثبت سند", "ثبت سند حسابداری"},
         )
 
+    def test_exact_alias_outranks_semantic_distractor(self):
+        self.retriever._cached_sources = [
+            {
+                "source_id": "faq:10",
+                "record_id": 10,
+                "source_type": "faq",
+                "title": "سامانه معاملات فصلی چیست؟",
+                "content": "تعریف سامانه معاملات فصلی",
+                "category": "حسابداری",
+                "keywords": "گزارش خرید و فروش فصلی چیست؟",
+                "source_reference": "",
+                "version": "",
+                "updated_at": "",
+                "_embedding": [1.0, 0.0],
+            },
+            {
+                "source_id": "faq:11",
+                "record_id": 11,
+                "source_type": "faq",
+                "title": "موعد عادی ارسال گزارش فصلی چیست؟",
+                "content": "مهلت ارسال گزارش",
+                "category": "حسابداری",
+                "keywords": "",
+                "source_reference": "",
+                "version": "",
+                "updated_at": "",
+                "_embedding": [0.0, 1.0],
+            },
+        ]
+        self.retriever._cached_at = time.monotonic()
+        matches = self.retriever.find_matches(
+            "گزارش خرید و فروش فصلی چیست؟",
+            limit=2,
+        )
+        self.assertEqual(matches[0]["source_id"], "faq:10")
+        self.assertEqual(matches[0]["phrase_score"], 1.0)
+
 
 class KnowledgeAnswerServiceTests(unittest.TestCase):
     def test_combines_multiple_approved_sources(self):

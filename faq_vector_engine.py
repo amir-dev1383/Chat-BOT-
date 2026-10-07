@@ -170,6 +170,22 @@ class FAQVectorEngine:
 
         results: List[Dict[str, Any]] = []
         for source in sources:
+            candidate_phrases = [
+                str(source.get("title") or "").strip(),
+                *[
+                    line.strip()
+                    for line in str(source.get("keywords") or "").splitlines()
+                    if line.strip()
+                ],
+            ]
+            phrase_score = max(
+                (
+                    fuzz.ratio(search_question, phrase) / 100.0
+                    for phrase in candidate_phrases
+                    if phrase
+                ),
+                default=0.0,
+            )
             searchable_title = " ".join(
                 [
                     str(source.get("title") or ""),
@@ -187,6 +203,9 @@ class FAQVectorEngine:
             else:
                 final_score = semantic_score * 0.82 + fuzzy_score * 0.18
 
+            if len(search_question) >= 10 and len(search_question.split()) >= 3:
+                final_score = max(final_score, phrase_score)
+
             if final_score < self.minimum_score:
                 continue
             public_source = {
@@ -199,6 +218,7 @@ class FAQVectorEngine:
                     "score": float(final_score),
                     "semantic_score": float(semantic_score),
                     "fuzzy_score": float(fuzzy_score),
+                    "phrase_score": float(phrase_score),
                     "matched_query": original_question,
                 }
             )
