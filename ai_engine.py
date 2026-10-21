@@ -2,6 +2,8 @@ import json
 import os
 import re
 import time
+from contextlib import contextmanager
+from contextvars import ContextVar
 from typing import Any, Dict, List, Optional
 
 from dotenv import load_dotenv
@@ -10,40 +12,111 @@ from dotenv import load_dotenv
 load_dotenv()
 
 
+_online_access_allowed = ContextVar("online_access_allowed", default=False)
+
+
 class AIEngine:
     """Lazy, validated access to the language and embedding models."""
 
     def __init__(self) -> None:
         self.response_model = os.getenv("OPENAI_RESPONSE_MODEL", "gpt-5.6-luna")
+        self.ollama_model = os.getenv("OLLAMA_MODEL", "gemma3:4b-it-q4_K_M")
+        self.ollama_base_url = os.getenv(
+            "OLLAMA_BASE_URL",
+            "http://127.0.0.1:11434/v1",
+        ).rstrip("/")
         self.embedding_model_name = os.getenv(
             "EMBEDDING_MODEL",
             "paraphrase-multilingual-MiniLM-L12-v2",
         )
         self.timeout_seconds = float(os.getenv("OPENAI_TIMEOUT_SECONDS", "30"))
+        self.ollama_timeout_seconds = float(
+            os.getenv("OLLAMA_TIMEOUT_SECONDS", "120")
+        )
+        self.ollama_max_output_tokens = int(
+            os.getenv("OLLAMA_MAX_OUTPUT_TOKENS", "800")
+        )
         self.retry_cooldown_seconds = int(
             os.getenv("OPENAI_RETRY_COOLDOWN_SECONDS", "60")
         )
         self._openai_client = None
+        self._ollama_client = None
         self._embedding_model = None
-        self._openai_unavailable_until = 0.0
+        self._provider_unavailable_until = {
+            "openai": 0.0,
+            "ollama": 0.0,
+        }
+
+    @staticmethod
+    def _env_flag(name: str, default: bool = False) -> bool:
+        value = os.getenv(name)
+        if value is None:
+            return default
+        return value.strip().lower() in {"1", "true", "yes", "on"}
+
+    @property
+    def active_provider(self) -> str:
+        """Select paid OpenAI only when authorized; otherwise use free local AI."""
+        mode = os.getenv("AI_MODE", "offline").strip().lower()
+        paid_openai_allowed = (
+            _online_access_allowed.get()
+            and mode in {"online", "auto"}
+            and bool(os.getenv("OPENAI_API_KEY", "").strip())
+        )
+        if paid_openai_allowed:
+            return "openai"
+
+        local_ollama_allowed = (
+            mode in {"local", "auto"}
+            and self._env_flag("OLLAMA_ENABLED", default=True)
+            and bool(self.ollama_model)
+        )
+        if local_ollama_allowed:
+            return "ollama"
+
+        return ""
 
     @property
     def enabled(self) -> bool:
-        return bool(os.getenv("OPENAI_API_KEY", "").strip())
+        return bool(self.active_provider)
 
-    def _get_client(self):
-        if not self.enabled:
-            return None
-        if time.monotonic() < self._openai_unavailable_until:
-            return None
-        if self._openai_client is None:
-            from openai import OpenAI
+    @contextmanager
+    def online_access(self, allowed: bool):
+        token = _online_access_allowed.set(bool(allowed))
+        try:
+            yield
+        finally:
+            _online_access_allowed.reset(token)
 
+    def _get_client(self, provider: Optional[str] = None):
+        provider_name = provider or self.active_provider
+        if not provider_name:
+            return None
+        if time.monotonic() < self._provider_unavailable_until.get(
+            provider_name,
+            0.0,
+        ):
+            return None
+
+        from openai import OpenAI
+
+        if provider_name == "openai" and self._openai_client is None:
             self._openai_client = OpenAI(
                 api_key=os.getenv("OPENAI_API_KEY"),
                 timeout=self.timeout_seconds,
             )
-        return self._openai_client
+        if provider_name == "ollama" and self._ollama_client is None:
+            self._ollama_client = OpenAI(
+                base_url=self.ollama_base_url,
+                api_key="ollama-local",
+                timeout=self.ollama_timeout_seconds,
+            )
+
+        if provider_name == "openai":
+            return self._openai_client
+        if provider_name == "ollama":
+            return self._ollama_client
+        return None
 
     def _get_embedding_model(self):
         if self._embedding_model is None:
@@ -77,13 +150,26 @@ class AIEngine:
             return None
 
     def _complete(self, prompt: str) -> str:
-        client = self._get_client()
+        provider = self.active_provider
+        client = self._get_client(provider)
         if client is None:
             return ""
+        model = self.response_model if provider == "openai" else self.ollama_model
+        request_prompt = prompt
+        if (
+            provider == "ollama"
+            and model.startswith("qwen3:")
+            and "instruct" not in model
+            and "thinking" not in model
+        ):
+            request_prompt = f"{prompt.rstrip()}\n\n/no_think"
         try:
-            response = client.responses.create(model=self.response_model, input=prompt)
+            request = {"model": model, "input": request_prompt}
+            if provider == "ollama":
+                request["max_output_tokens"] = self.ollama_max_output_tokens
+            response = client.responses.create(**request)
         except Exception:
-            self._openai_unavailable_until = (
+            self._provider_unavailable_until[provider] = (
                 time.monotonic() + self.retry_cooldown_seconds
             )
             raise
@@ -200,27 +286,8 @@ class AIEngine:
         clean_question = str(question or "").strip()
         if not clean_question:
             return []
-        if self.enabled:
-            prompt = f"""
-سؤال کاربر درباره نرم‌افزار مدریک را به پرسش‌های مستقل قابل جستجو تقسیم کن.
-اگر سؤال فقط یک موضوع دارد، همان یک سؤال را برگردان.
-حداکثر {max_parts} پرسش بساز. معنی، نام ماژول‌ها، خطاها و محدودیت‌ها را حفظ کن.
-هیچ پاسخی تولید نکن و چیزی به سؤال اضافه نکن.
-
-سؤال:
-{clean_question}
-
-فقط JSON برگردان:
-{{"questions":["..."]}}
-"""
-            try:
-                result = self._parse_json_object(self._complete(prompt)) or {}
-                parts = self._unique_strings(result.get("questions") or [], max_parts)
-                if parts:
-                    return parts
-            except Exception:
-                pass
-
+        # Keep decomposition deterministic. A language model can add questions
+        # the customer never asked and retrieve unrelated knowledge.
         return self._decompose_offline(clean_question, max_parts)
 
     def compose_grounded_answer(
@@ -260,6 +327,7 @@ class AIEngine:
 - بخش‌های قابل پاسخ را یک پاسخ منسجم و مرحله‌ای کن.
 - بخش بدون شاهد را در unanswered_parts بگذار و حدس نزن.
 - used_source_ids فقط باید شامل SOURCE_IDهای بالا باشد.
+- شناسه‌های داخلی SOURCE_ID، faq و doc را هرگز داخل متن answer ننویس.
 - اگر هیچ بخش قابل پاسخ نیست answer را خالی و confidence را صفر کن.
 
 فقط JSON برگردان:
@@ -301,6 +369,7 @@ class AIEngine:
 نوع پیام فقط یکی از این‌هاست:
 - smalltalk: سلام، احوالپرسی، تشکر یا خداحافظی.
 - product_question: سؤال درباره امکانات، خطاها، ماژول‌ها و محصولات مدریک.
+- general_accounting: سؤال آموزشی درباره مفاهیم ثابت و عمومی حسابداری که مسیر نرم‌افزار مدریک یا قانون و نرخ روز را نمی‌خواهد.
 - support_request: درخواست تیکت/انسان، دریافت‌نکردن پاسخ، یا حل‌نشدن مشکل پس از راه‌حل.
 - clarification_request: کاربر پاسخ قبلی یا بخش مشخصی از آن را نفهمیده و توضیح ساده‌تر می‌خواهد. فقط با وجود پاسخ قبلی.
 - unclear: هدف پیام واقعاً قابل تشخیص نیست.
@@ -323,6 +392,7 @@ class AIEngine:
         allowed_types = {
             "smalltalk",
             "product_question",
+            "general_accounting",
             "support_request",
             "clarification_request",
             "unclear",
@@ -333,6 +403,54 @@ class AIEngine:
             return fallback
         return {
             "type": message_type,
+            "confidence": self._safe_float(result.get("confidence")),
+        }
+
+    def generate_general_accounting_reply(self, question: str) -> Dict[str, Any]:
+        """Answer stable accounting concepts without inventing Medrik behavior."""
+        fallback = {"answer": "", "confidence": 0.0}
+        if not self.enabled or not self._env_flag(
+            "GENERAL_ACCOUNTING_AI_ENABLED",
+            default=False,
+        ):
+            return fallback
+        normalized_question = str(question or "").strip().lower()
+        product_markers = (
+            "مدریک",
+            "نرم افزار",
+            "نرم‌افزار",
+            "سامانه",
+            "از کدام منو",
+            "کدام منو",
+            "کدام دکمه",
+            "ماژول",
+            "خطا",
+        )
+        if any(marker in normalized_question for marker in product_markers):
+            return fallback
+        prompt = f"""
+تو یک مدرس ارشد حسابداری هستی. فقط یک مفهوم عمومی و پایدار حسابداری را به فارسی ساده و دقیق توضیح بده.
+
+سؤال:
+{question}
+
+- اگر سؤال درباره مسیر منو، قابلیت، تنظیمات یا خطای نرم‌افزار مدریک است پاسخ نده.
+- اگر پاسخ به قانون، نرخ، مهلت یا بخشنامه روز وابسته است پاسخ قطعی نده.
+- نام دکمه، مسیر نرم‌افزار، عدد یا قانون را حدس نزن.
+- تعریف استاندارد حسابداری و ماهیت بدهکار/بستانکار را قبل از پاسخ در ذهن خود کنترل کن.
+- اگر از درستی پاسخ مطمئن نیستی answer را خالی و confidence را صفر کن.
+- پاسخ را کوتاه، آموزشی و روشن بنویس.
+- اگر سؤال مناسب دانش عمومی حسابداری نیست answer را خالی و confidence را صفر کن.
+
+فقط JSON برگردان:
+{{"answer":"...","confidence":0.0}}
+"""
+        try:
+            result = self._parse_json_object(self._complete(prompt)) or {}
+        except Exception:
+            return fallback
+        return {
+            "answer": str(result.get("answer") or "").strip(),
             "confidence": self._safe_float(result.get("confidence")),
         }
 
@@ -366,6 +484,87 @@ class AIEngine:
             f"حتماً. منظور پاسخ قبلی این بود:\n\n{previous_answer}\n\n"
             "دقیقاً کدام مرحله هنوز نامفهوم است؟"
         )
+
+    def generate_support_clarifying_question(
+        self,
+        question: str,
+        candidate_titles: Optional[List[str]] = None,
+        clarification_round: int = 1,
+    ) -> str:
+        """Ask for one useful detail without inventing a product answer."""
+        normalized = str(question or "").strip().casefold()
+        if "خطا" in normalized:
+            fallback = (
+                "لطفاً نام ماژول و متن دقیق خطایی را که می‌بینید بنویسید؛ "
+                "همچنین بگویید خطا بعد از انجام کدام مرحله نمایش داده می‌شود."
+            )
+        elif any(word in normalized for word in ("باز نمی", "بالا نمی", "اجرا نمی")):
+            if clarification_round >= 2:
+                fallback = (
+                    "مشکل قبل از ورود نمایش داده می‌شود یا بعد از ورود؟ "
+                    "اگر بعد از ورود است، نام صفحه یا ماژولی را که باز می‌کنید بنویسید."
+                )
+            else:
+                fallback = (
+                    "برنامه اصلاً اجرا نمی‌شود یا بعد از ورود متوقف می‌شود؟ "
+                    "اگر پیام خطایی نمایش داده می‌شود، متن دقیق آن را هم بنویسید."
+                )
+        else:
+            fallback = (
+                "لطفاً نام ماژول، کاری که می‌خواهید انجام دهید و نتیجه‌ای را "
+                "که الان می‌بینید بنویسید."
+            )
+
+        if not self.enabled:
+            return fallback
+
+        candidates = "\n".join(
+            f"- {str(title).strip()}"
+            for title in (candidate_titles or [])[:3]
+            if str(title or "").strip()
+        ) or "مورد نزدیک قابل‌اعتمادی پیدا نشد"
+        prompt = f"""
+تو دستیار پشتیبانی مدریک هستی. هنوز اطلاعات کافی برای پاسخ قطعی وجود ندارد.
+
+پیام و توضیحات فعلی کاربر:
+{question}
+
+FAQهای نزدیک احتمالی:
+{candidates}
+
+مرحله روشن‌سازی: {clarification_round}
+
+- فقط یک سؤال کوتاه و مشخص بپرس که پاسخ کاربر بتواند موضوع را به FAQ درست وصل کند.
+- در اولویت نام ماژول، کاری که کاربر انجام می‌دهد، مرحله بروز مشکل و متن دقیق خطا را بپرس.
+- برنامه از قبل مشخص است و نرم‌افزار مدریک است؛ نام، مدل یا نسخه برنامه را نپرس.
+- جزئیاتی را که کاربر در پیام‌های فعلی گفته دوباره نپرس؛ سؤال این مرحله باید اطلاعات جدید بگیرد.
+- پاسخ فنی، مسیر منو یا راه‌حل نساز.
+- تیکت پیشنهاد نده.
+- چند سؤال پراکنده نپرس؛ یک پیام طبیعی و کوتاه بنویس.
+"""
+        try:
+            reply = self._complete(prompt)
+        except Exception:
+            reply = ""
+        invalid_phrases = (
+            "مدل دقیق برنامه",
+            "مدل برنامه",
+            "نام برنامه",
+            "چه برنامه ای",
+            "چه برنامه‌ای",
+        )
+        if any(phrase in reply.casefold() for phrase in invalid_phrases):
+            reply = ""
+        if (
+            clarification_round >= 2
+            and "صفحه سفید" in normalized
+            and any(
+                phrase in reply.casefold()
+                for phrase in ("چه اتفاقی", "صفحه سفید به چه معناست")
+            )
+        ):
+            reply = ""
+        return reply or fallback
 
     def generate_smalltalk_reply(self, message: str) -> str:
         if not self.enabled:

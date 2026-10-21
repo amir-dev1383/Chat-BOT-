@@ -319,6 +319,16 @@
       line-height:1.9;
     }
 
+    .permission-grid{display:grid;gap:8px}
+    .permission-row{
+      display:grid;grid-template-columns:minmax(120px,1fr) auto auto;
+      align-items:center;gap:12px;padding:9px 10px;border-radius:10px;
+      background:rgba(255,255,255,.035);font-size:12px;
+    }
+    .permission-choice{display:flex;align-items:center;gap:6px;color:var(--muted)}
+    .permission-choice input{width:18px;height:18px;margin:0}
+    .credit-balance{font-size:22px;font-weight:900;color:#bfffd2;margin:4px 0 10px}
+
     @media (max-width:900px){
       body{
         padding:12px;
@@ -361,6 +371,7 @@
       <div class="top-actions">
         <a class="btn-link" href="/admin/feedback-report">پنل پشتیبانی</a>
         <a class="btn-link" href="/admin/faq">پایگاه دانش</a>
+        <a class="btn-link" href="{{ url_for('admin_commerce') }}">اعتبار و فروش</a>
         <a class="btn-link" href="/home">بازگشت به چت‌بات</a>
       </div>
     </header>
@@ -404,7 +415,7 @@
             <label>نقش</label>
             <select name="role">
               {% for role_key, role_label in role_options.items() %}
-                <option value="{{ role_key }}" {% if role_key == "support_agent" %}selected{% endif %}>
+                <option value="{{ role_key }}" {% if role_key == "customer" %}selected{% endif %}>
                   {{ role_label }}
                 </option>
               {% endfor %}
@@ -528,6 +539,60 @@
                     <br>
                     وضعیت قفل حساب: {{ user.locked_until }}
                   </div>
+                </div>
+              </div>
+
+              <div class="split">
+                <div class="box">
+                  <h3>دسترسی ماژول‌ها</h3>
+                  <form method="post" action="/admin/users/{{ user.id }}/modules">
+                    <div class="permission-grid">
+                      {% for module in modules %}
+                        {% set access = user.module_access.get(module.id, {}) %}
+                        <div class="permission-row">
+                          <strong>{{ module.name }}</strong>
+                          <label class="permission-choice">
+                            <input type="checkbox" name="offline_{{ module.id }}" value="1" {% if access.get('offline') %}checked{% endif %}>
+                            آفلاین
+                          </label>
+                          <label class="permission-choice">
+                            <input type="checkbox" name="online_{{ module.id }}" value="1" {% if access.get('online') %}checked{% endif %}>
+                            آنلاین
+                          </label>
+                        </div>
+                      {% endfor %}
+                    </div>
+                    <div class="row-actions">
+                      <button class="btn-primary" type="submit">ذخیره دسترسی ماژول‌ها</button>
+                    </div>
+                  </form>
+                </div>
+
+                <div class="box">
+                  <h3>کیف اعتبار هوش مصنوعی</h3>
+                  <div class="credit-balance">{{ "{:,}".format(user.credit_balance) }} اعتبار</div>
+                  <div class="hint">رزروشده: {{ "{:,}".format(user.reserved_credit) }}</div>
+                  <form method="post" action="/admin/users/{{ user.id }}/credits">
+                    <div class="form-grid">
+                      <div class="field">
+                        <label>افزایش اعتبار</label>
+                        <input name="amount" type="number" required placeholder="مثلاً 3000">
+                      </div>
+                      <div class="field">
+                        <label>توضیحات</label>
+                        <input name="description" placeholder="خرید یا اصلاح دستی">
+                      </div>
+                      <div class="field full">
+                        <label class="permission-choice">
+                          <input type="checkbox" name="online_enabled" value="1" {% if user.online_enabled %}checked{% endif %}>
+                          استفاده آنلاین برای این کاربر فعال باشد
+                        </label>
+                      </div>
+                    </div>
+                    <div class="row-actions">
+                      <button class="btn-secondary" type="submit">ثبت تغییر اعتبار</button>
+                    </div>
+                  </form>
                 </div>
               </div>
             </details>

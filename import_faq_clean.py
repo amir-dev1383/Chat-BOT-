@@ -188,6 +188,14 @@ def main():
 
     with engine.begin() as conn:
         columns = get_columns(conn)
+        module_ids = {}
+        if "module_id" in columns:
+            module_ids = {
+                row[0]: int(row[1])
+                for row in conn.execute(
+                    text("SELECT code, id FROM dbo.modules WHERE is_active = 1")
+                ).fetchall()
+            }
 
         for row in ws.iter_rows(min_row=2):
             question = clean_text(row[question_col].value)
@@ -206,6 +214,8 @@ def main():
                 keywords = clean_text(row[keywords_col].value)
 
             category = detect_faq_category(question, excel_category)
+            module_code = "accounting" if category == "حسابداری" else "system"
+            module_id = module_ids.get(module_code)
 
             if category == "حسابداری":
                 accounting_count += 1
@@ -231,6 +241,7 @@ def main():
                     "answer": answer,
                     "category": category,
                     "keywords": keywords,
+                    "module_id": module_id,
                     "is_active": 1,
                     "updated_at": now,
                 }
@@ -239,8 +250,12 @@ def main():
                     set_parts.append("answer = :answer")
                 if "category" in columns:
                     set_parts.append("category = :category")
-                if "keywords" in columns:
+                if "keywords_text" in columns:
+                    set_parts.append("keywords_text = :keywords")
+                elif "keywords" in columns:
                     set_parts.append("keywords = :keywords")
+                if "module_id" in columns:
+                    set_parts.append("module_id = :module_id")
                 if "is_active" in columns:
                     set_parts.append("is_active = :is_active")
                 if "updated_at" in columns:
@@ -263,12 +278,17 @@ def main():
                     "answer": answer,
                     "category": category,
                     "keywords": keywords,
+                    "keywords_text": keywords,
+                    "module_id": module_id,
                     "is_active": 1,
                     "created_at": now,
                     "updated_at": now,
                 }
 
-                for col in ["question", "answer", "category", "keywords", "is_active", "created_at", "updated_at"]:
+                for col in [
+                    "question", "answer", "category", "keywords_text",
+                    "module_id", "is_active", "created_at", "updated_at"
+                ]:
                     if col in columns:
                         insert_cols.append(col)
                         values.append(f":{col}")

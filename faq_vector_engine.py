@@ -1,4 +1,5 @@
 import os
+import re
 import time
 from typing import Any, Dict, List, Optional
 
@@ -28,7 +29,8 @@ class FAQVectorEngine:
             rows = conn.execute(
                 text(
                     """
-                    SELECT id, question, answer, category, keywords_text, updated_at
+                    SELECT id, question, answer, category, keywords_text,
+                           module_id, updated_at
                     FROM dbo.knowledge_base
                     WHERE is_active = 1
                       AND question IS NOT NULL
@@ -52,6 +54,7 @@ class FAQVectorEngine:
                             source_type,
                             source_reference,
                             version,
+                            module_id,
                             updated_at
                         FROM dbo.knowledge_documents
                         WHERE is_active = 1
@@ -89,6 +92,7 @@ class FAQVectorEngine:
                     "keywords": str(row.get("keywords_text") or "").strip(),
                     "source_reference": "",
                     "version": "",
+                    "module_id": row.get("module_id"),
                     "updated_at": row.get("updated_at"),
                 }
             )
@@ -104,6 +108,7 @@ class FAQVectorEngine:
                     "keywords": "",
                     "source_reference": str(row.get("source_reference") or "").strip(),
                     "version": str(row.get("version") or "").strip(),
+                    "module_id": row.get("module_id"),
                     "updated_at": row.get("updated_at"),
                 }
             )
@@ -124,19 +129,83 @@ class FAQVectorEngine:
         self._cached_at = now
         return self._cached_sources
 
+    def find_exact_match(
+        self,
+        user_question: str,
+        allowed_module_ids: Optional[List[int]] = None,
+    ) -> Optional[Dict[str, Any]]:
+        """Return an exact FAQ without loading embeddings or calling Ollama."""
+        normalized_question = self.normalize_question(user_question).casefold()
+        if not normalized_question:
+            return None
+        allowed_ids = (
+            {int(item) for item in allowed_module_ids}
+            if allowed_module_ids is not None
+            else None
+        )
+        for row in self.load_faqs():
+            module_id = row.get("module_id")
+            if allowed_ids is not None and (
+                module_id is None or int(module_id) not in allowed_ids
+            ):
+                continue
+            title = str(row.get("question") or "").strip()
+            if self.normalize_question(title).casefold() != normalized_question:
+                continue
+            return {
+                "source_id": f'faq:{row["id"]}',
+                "record_id": int(row["id"]),
+                "source_type": "faq",
+                "title": title,
+                "content": str(row.get("answer") or "").strip(),
+                "category": str(row.get("category") or "عمومی").strip(),
+                "keywords": str(row.get("keywords_text") or "").strip(),
+                "source_reference": "",
+                "version": "",
+                "module_id": module_id,
+                "updated_at": row.get("updated_at"),
+                "score": 1.0,
+                "semantic_score": 1.0,
+                "fuzzy_score": 1.0,
+                "phrase_score": 1.0,
+                "matched_query": user_question,
+                "matched_queries": [user_question],
+                "matched_query_scores": {user_question: 1.0},
+            }
+        return None
+
     @staticmethod
     def normalize_question(value: str) -> str:
         return " ".join(str(value or "").strip().split())
 
+    @classmethod
+    def _search_variants(cls, value: str) -> List[str]:
+        """Add narrow, deterministic aliases for common customer wording."""
+        original = cls.normalize_question(value)
+        if not original:
+            return []
+
+        variants = [original]
+        compact = original.replace("\u200c", " ")
+        if "سند" in compact and re.search(
+            r"(?:بزن(?:م|ی|یم|ید|ن|ند)?|زدن|می\s*زن(?:م|ی|یم|ید|ن|ند)?)",
+            compact,
+        ):
+            variants.append("ثبت سند حسابداری دستی چگونه است؟")
+
+        return list(dict.fromkeys(variants))
+
     @staticmethod
     def _source_search_text(source: Dict[str, Any]) -> str:
+        # Retrieval should describe the question, not the (potentially long)
+        # answer. Embedding the answer diluted short FAQ titles and caused
+        # ordinary paraphrases to match unrelated records.
         return " | ".join(
             part
             for part in [
                 str(source.get("title") or "").strip(),
                 str(source.get("keywords") or "").strip(),
                 str(source.get("category") or "").strip(),
-                str(source.get("content") or "").strip()[:1800],
             ]
             if part
         )
@@ -150,23 +219,36 @@ class FAQVectorEngine:
         except Exception:
             return 0.0
 
-    def find_matches(self, user_question: str, limit: int = 5) -> List[Dict[str, Any]]:
+    def find_matches(
+        self,
+        user_question: str,
+        limit: int = 5,
+        allowed_module_ids: Optional[List[int]] = None,
+    ) -> List[Dict[str, Any]]:
         original_question = self.normalize_question(user_question)
         if not original_question:
             return []
 
-        rewrite = self.ai.rewrite_question(original_question)
-        search_question = self.normalize_question(
-            rewrite.get("rewritten_question") or original_question
-        )
+        # Search the customer's wording directly. Model rewrites can change
+        # intent and add unnecessary Ollama latency. Embeddings still support
+        # normal paraphrases.
+        search_questions = self._search_variants(original_question)
         sources = self.load_sources()
+        if allowed_module_ids is not None:
+            allowed_ids = {int(item) for item in allowed_module_ids}
+            sources = [
+                source
+                for source in sources
+                if source.get("module_id") is not None
+                and int(source["module_id"]) in allowed_ids
+            ]
         if not sources:
             return []
 
         try:
-            query_embedding = self.ai.create_embedding(search_question)
+            query_embeddings = self.ai.create_embeddings(search_questions)
         except Exception:
-            query_embedding = None
+            query_embeddings = [None] * len(search_questions)
 
         results: List[Dict[str, Any]] = []
         for source in sources:
@@ -178,14 +260,6 @@ class FAQVectorEngine:
                     if line.strip()
                 ],
             ]
-            phrase_score = max(
-                (
-                    fuzz.ratio(search_question, phrase) / 100.0
-                    for phrase in candidate_phrases
-                    if phrase
-                ),
-                default=0.0,
-            )
             searchable_title = " ".join(
                 [
                     str(source.get("title") or ""),
@@ -193,18 +267,52 @@ class FAQVectorEngine:
                     str(source.get("category") or ""),
                 ]
             )
-            fuzzy_score = fuzz.token_set_ratio(search_question, searchable_title) / 100.0
-            semantic_score = self._dot_similarity(
-                query_embedding,
-                source.get("_embedding"),
-            )
-            if query_embedding is None or source.get("_embedding") is None:
-                final_score = fuzzy_score
-            else:
-                final_score = semantic_score * 0.82 + fuzzy_score * 0.18
+            best_variant = original_question
+            phrase_score = 0.0
+            fuzzy_score = 0.0
+            semantic_score = 0.0
+            final_score = 0.0
+            for index, search_question in enumerate(search_questions):
+                variant_phrase_score = max(
+                    (
+                        fuzz.ratio(search_question, phrase) / 100.0
+                        for phrase in candidate_phrases
+                        if phrase
+                    ),
+                    default=0.0,
+                )
+                variant_fuzzy_score = (
+                    fuzz.token_set_ratio(search_question, searchable_title) / 100.0
+                )
+                query_embedding = (
+                    query_embeddings[index]
+                    if index < len(query_embeddings)
+                    else None
+                )
+                variant_semantic_score = self._dot_similarity(
+                    query_embedding,
+                    source.get("_embedding"),
+                )
+                if query_embedding is None or source.get("_embedding") is None:
+                    variant_final_score = variant_fuzzy_score
+                else:
+                    variant_final_score = (
+                        variant_semantic_score * 0.82
+                        + variant_fuzzy_score * 0.18
+                    )
 
-            if len(search_question) >= 10 and len(search_question.split()) >= 3:
-                final_score = max(final_score, phrase_score)
+                if len(search_question) >= 10 and len(search_question.split()) >= 3:
+                    variant_final_score = max(
+                        variant_final_score,
+                        variant_phrase_score,
+                    )
+
+                if variant_final_score > final_score:
+                    best_variant = search_question
+                    phrase_score = variant_phrase_score
+                    fuzzy_score = variant_fuzzy_score
+                    semantic_score = variant_semantic_score
+                    final_score = variant_final_score
 
             if final_score < self.minimum_score:
                 continue
@@ -220,6 +328,7 @@ class FAQVectorEngine:
                     "fuzzy_score": float(fuzzy_score),
                     "phrase_score": float(phrase_score),
                     "matched_query": original_question,
+                    "search_variant": best_variant,
                 }
             )
             results.append(public_source)
@@ -232,10 +341,15 @@ class FAQVectorEngine:
         subquestions: List[str],
         per_query: int = 4,
         max_total: int = 10,
+        allowed_module_ids: Optional[List[int]] = None,
     ) -> List[Dict[str, Any]]:
         best_by_id: Dict[str, Dict[str, Any]] = {}
         for question in subquestions:
-            for match in self.find_matches(question, limit=per_query):
+            for match in self.find_matches(
+                question,
+                limit=per_query,
+                allowed_module_ids=allowed_module_ids,
+            ):
                 source_id = str(match.get("source_id"))
                 previous = best_by_id.get(source_id)
                 if previous is None:

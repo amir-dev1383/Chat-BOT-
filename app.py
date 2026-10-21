@@ -5,6 +5,7 @@ from datetime import datetime, timedelta, timezone
 from ai_engine import ai_engine 
 from functools import wraps
 from pathlib import Path
+from decimal import Decimal, InvalidOperation
 from typing import Any, Dict, List, Optional
 from urllib.parse import quote_plus
 from dotenv import load_dotenv
@@ -14,6 +15,8 @@ from sqlalchemy import create_engine, text
 from werkzeug.security import check_password_hash, generate_password_hash
 from faq_vector_engine import FAQVectorEngine
 from knowledge_service import KnowledgeAnswerService
+from commercial_service import available_credit, credit_exhausted_message
+from payment_provider import payment_provider
 
 from accounting_qa_data import accounting_qa_data, greetings, quick_replies
 
@@ -46,6 +49,7 @@ DEFAULT_ADMIN_NAME = os.getenv("DEFAULT_ADMIN_NAME", "مدیر سیستم")
 
 MAX_FAILED_LOGIN_ATTEMPTS = int(os.getenv("MAX_FAILED_LOGIN_ATTEMPTS", "5"))
 LOGIN_LOCK_MINUTES = int(os.getenv("LOGIN_LOCK_MINUTES", "15"))
+FIXED_USD_TO_TOMAN = 270_000
 
 UNANSWERED_SIMILARITY_THRESHOLD = 88
 SMART_ANSWER_MIN_SCORE = 68
@@ -56,6 +60,8 @@ USER_ROLE_LABELS = {
     "admin": "مدیر سیستم",
     "support_manager": "مدیر پشتیبانی",
     "support_agent": "کارشناس پشتیبانی",
+    "sales": "واحد فروش",
+    "customer": "کاربر مشتری",
 }
 
 UNANSWERED_STATUS_LABELS = {
@@ -93,6 +99,10 @@ ACTIVITY_ACTION_LABELS = {
     "user_updated": "ویرایش اطلاعات کاربر",
     "user_toggled": "فعال/غیرفعال کردن کاربر",
     "user_password_reset": "تغییر رمز عبور کاربر",
+    "user_modules_updated": "تغییر دسترسی ماژول های کاربر",
+    "ai_credit_adjusted": "تغییر دستی اعتبار هوش مصنوعی",
+    "ai_package_created": "ساخت بسته اعتبار هوش مصنوعی",
+    "ai_package_toggled": "فعال/غیرفعال کردن بسته اعتبار",
 }
 
 ACTIVITY_ENTITY_LABELS = {
@@ -104,6 +114,8 @@ ACTIVITY_ENTITY_LABELS = {
     "knowledge_candidate": "پیشنهاد آموزشی",
     "user": "کاربر",
     "support_request": "درخواست پشتیبانی",
+    "ai_credit": "اعتبار هوش مصنوعی",
+    "ai_package": "بسته اعتبار",
 }
 
 CHAR_MAP = str.maketrans(
@@ -679,6 +691,208 @@ def init_db() -> None:
         conn.execute(
             text(
                 """
+                IF OBJECT_ID(N'dbo.modules', N'U') IS NULL
+                BEGIN
+                    CREATE TABLE dbo.modules (
+                        id INT IDENTITY(1,1) PRIMARY KEY,
+                        code NVARCHAR(80) NOT NULL UNIQUE,
+                        name NVARCHAR(150) NOT NULL,
+                        keywords_text NVARCHAR(MAX) NULL,
+                        is_active BIT NOT NULL DEFAULT 1,
+                        created_at NVARCHAR(80) NOT NULL,
+                        updated_at NVARCHAR(80) NOT NULL
+                    );
+                END;
+
+                IF NOT EXISTS (SELECT 1 FROM dbo.modules WHERE code = N'accounting')
+                    INSERT INTO dbo.modules (code, name, keywords_text, is_active, created_at, updated_at)
+                    VALUES (N'accounting', N'حسابداری', N'حسابداری\nسند\nمالیات\nسامانه مؤدیان\nاظهارنامه', 1,
+                            CONVERT(NVARCHAR(80), SYSUTCDATETIME(), 127), CONVERT(NVARCHAR(80), SYSUTCDATETIME(), 127));
+                IF NOT EXISTS (SELECT 1 FROM dbo.modules WHERE code = N'inventory')
+                    INSERT INTO dbo.modules (code, name, keywords_text, is_active, created_at, updated_at)
+                    VALUES (N'inventory', N'انبار', N'انبار\nموجودی\nکاردکس\nرسید انبار\nحواله انبار', 1,
+                            CONVERT(NVARCHAR(80), SYSUTCDATETIME(), 127), CONVERT(NVARCHAR(80), SYSUTCDATETIME(), 127));
+                IF NOT EXISTS (SELECT 1 FROM dbo.modules WHERE code = N'sales')
+                    INSERT INTO dbo.modules (code, name, keywords_text, is_active, created_at, updated_at)
+                    VALUES (N'sales', N'فروش', N'فروش\nفاکتور فروش\nمشتری\nپورسانت', 1,
+                            CONVERT(NVARCHAR(80), SYSUTCDATETIME(), 127), CONVERT(NVARCHAR(80), SYSUTCDATETIME(), 127));
+                IF NOT EXISTS (SELECT 1 FROM dbo.modules WHERE code = N'payroll')
+                    INSERT INTO dbo.modules (code, name, keywords_text, is_active, created_at, updated_at)
+                    VALUES (N'payroll', N'حقوق و دستمزد', N'حقوق\nدستمزد\nحقوق و دستمزد\nفیش حقوقی\nبیمه', 1,
+                            CONVERT(NVARCHAR(80), SYSUTCDATETIME(), 127), CONVERT(NVARCHAR(80), SYSUTCDATETIME(), 127));
+                IF NOT EXISTS (SELECT 1 FROM dbo.modules WHERE code = N'system')
+                    INSERT INTO dbo.modules (code, name, keywords_text, is_active, created_at, updated_at)
+                    VALUES (N'system', N'مدیریت سیستم', N'مدیریت سیستم\nکاربر\nدسترسی\nتنظیمات\nپشتیبان گیری', 1,
+                            CONVERT(NVARCHAR(80), SYSUTCDATETIME(), 127), CONVERT(NVARCHAR(80), SYSUTCDATETIME(), 127));
+
+                IF COL_LENGTH('dbo.knowledge_base', 'module_id') IS NULL
+                    ALTER TABLE dbo.knowledge_base ADD module_id INT NULL;
+
+                EXEC(N'
+                    UPDATE dbo.knowledge_base
+                    SET module_id = (SELECT TOP 1 id FROM dbo.modules WHERE code = N''accounting'')
+                    WHERE module_id IS NULL AND category LIKE N''حسابداری%'';
+
+                    UPDATE dbo.knowledge_base
+                    SET module_id = (SELECT TOP 1 id FROM dbo.modules WHERE code = N''system'')
+                    WHERE module_id IS NULL;
+                ');
+
+                IF OBJECT_ID(N'dbo.user_module_access', N'U') IS NULL
+                BEGIN
+                    CREATE TABLE dbo.user_module_access (
+                        user_id INT NOT NULL,
+                        module_id INT NOT NULL,
+                        can_use_offline BIT NOT NULL DEFAULT 1,
+                        can_use_online BIT NOT NULL DEFAULT 0,
+                        created_at NVARCHAR(80) NOT NULL,
+                        updated_at NVARCHAR(80) NOT NULL,
+                        CONSTRAINT PK_user_module_access PRIMARY KEY (user_id, module_id),
+                        CONSTRAINT FK_user_module_access_users FOREIGN KEY (user_id) REFERENCES dbo.users(id),
+                        CONSTRAINT FK_user_module_access_modules FOREIGN KEY (module_id) REFERENCES dbo.modules(id)
+                    );
+                END;
+
+                INSERT INTO dbo.user_module_access (
+                    user_id, module_id, can_use_offline, can_use_online, created_at, updated_at
+                )
+                SELECT
+                    users.id, modules.id, 1, 0,
+                    CONVERT(NVARCHAR(80), SYSUTCDATETIME(), 127),
+                    CONVERT(NVARCHAR(80), SYSUTCDATETIME(), 127)
+                FROM dbo.users AS users
+                CROSS JOIN dbo.modules AS modules
+                WHERE modules.is_active = 1
+                  AND NOT EXISTS (
+                      SELECT 1 FROM dbo.user_module_access AS access
+                      WHERE access.user_id = users.id AND access.module_id = modules.id
+                  );
+
+                IF OBJECT_ID(N'dbo.ai_credit_accounts', N'U') IS NULL
+                BEGIN
+                    CREATE TABLE dbo.ai_credit_accounts (
+                        user_id INT PRIMARY KEY,
+                        balance BIGINT NOT NULL DEFAULT 0,
+                        reserved_balance BIGINT NOT NULL DEFAULT 0,
+                        total_purchased BIGINT NOT NULL DEFAULT 0,
+                        total_consumed BIGINT NOT NULL DEFAULT 0,
+                        online_enabled BIT NOT NULL DEFAULT 0,
+                        updated_at NVARCHAR(80) NOT NULL,
+                        CONSTRAINT FK_ai_credit_accounts_users FOREIGN KEY (user_id) REFERENCES dbo.users(id),
+                        CONSTRAINT CK_ai_credit_accounts_nonnegative CHECK (
+                            balance >= 0 AND reserved_balance >= 0
+                            AND total_purchased >= 0 AND total_consumed >= 0
+                        )
+                    );
+                END;
+
+                INSERT INTO dbo.ai_credit_accounts (
+                    user_id, balance, reserved_balance, total_purchased,
+                    total_consumed, online_enabled, updated_at
+                )
+                SELECT id, 0, 0, 0, 0, 0, CONVERT(NVARCHAR(80), SYSUTCDATETIME(), 127)
+                FROM dbo.users AS users
+                WHERE NOT EXISTS (
+                    SELECT 1 FROM dbo.ai_credit_accounts AS accounts
+                    WHERE accounts.user_id = users.id
+                );
+
+                IF OBJECT_ID(N'dbo.ai_credit_transactions', N'U') IS NULL
+                BEGIN
+                    CREATE TABLE dbo.ai_credit_transactions (
+                        id BIGINT IDENTITY(1,1) PRIMARY KEY,
+                        user_id INT NOT NULL,
+                        transaction_type NVARCHAR(40) NOT NULL,
+                        amount BIGINT NOT NULL,
+                        balance_before BIGINT NOT NULL,
+                        balance_after BIGINT NOT NULL,
+                        request_id NVARCHAR(120) NULL,
+                        order_id BIGINT NULL,
+                        description NVARCHAR(500) NULL,
+                        created_by INT NULL,
+                        created_at NVARCHAR(80) NOT NULL,
+                        CONSTRAINT FK_ai_credit_transactions_users FOREIGN KEY (user_id) REFERENCES dbo.users(id)
+                    );
+                END;
+
+                IF OBJECT_ID(N'dbo.ai_credit_packages', N'U') IS NULL
+                BEGIN
+                    CREATE TABLE dbo.ai_credit_packages (
+                        id INT IDENTITY(1,1) PRIMARY KEY,
+                        name NVARCHAR(150) NOT NULL,
+                        description NVARCHAR(500) NULL,
+                        credit_amount BIGINT NOT NULL,
+                        duration_months INT NOT NULL,
+                        price_usd DECIMAL(18,4) NOT NULL,
+                        is_active BIT NOT NULL DEFAULT 1,
+                        created_at NVARCHAR(80) NOT NULL,
+                        updated_at NVARCHAR(80) NOT NULL,
+                        CONSTRAINT CK_ai_credit_packages_values CHECK (
+                            credit_amount > 0 AND duration_months > 0 AND price_usd >= 0
+                        )
+                    );
+                END;
+
+                IF COL_LENGTH('dbo.ai_credit_packages', 'duration_months') IS NULL
+                    ALTER TABLE dbo.ai_credit_packages ADD duration_months INT NULL;
+
+                EXEC(N'UPDATE dbo.ai_credit_packages SET duration_months = 1 WHERE duration_months IS NULL;');
+
+                EXEC(N'
+                    IF NOT EXISTS (SELECT 1 FROM dbo.ai_credit_packages)
+                    BEGIN
+                        INSERT INTO dbo.ai_credit_packages (
+                            name, description, credit_amount, duration_months,
+                            price_usd, is_active, created_at, updated_at
+                        ) VALUES
+                        (N''اشتراک یک‌ماهه'', N''مناسب استفاده سبک و شروع کار'', 3000, 1, 9, 1,
+                         CONVERT(NVARCHAR(80), SYSUTCDATETIME(), 127), CONVERT(NVARCHAR(80), SYSUTCDATETIME(), 127)),
+                        (N''اشتراک سه‌ماهه'', N''مناسب استفاده منظم کاربران'', 12000, 3, 25, 1,
+                         CONVERT(NVARCHAR(80), SYSUTCDATETIME(), 127), CONVERT(NVARCHAR(80), SYSUTCDATETIME(), 127)),
+                        (N''اشتراک یک‌ساله'', N''مناسب استفاده بلندمدت شرکت‌ها'', 60000, 12, 79, 1,
+                         CONVERT(NVARCHAR(80), SYSUTCDATETIME(), 127), CONVERT(NVARCHAR(80), SYSUTCDATETIME(), 127));
+                    END;
+                ');
+
+                IF OBJECT_ID(N'dbo.exchange_rates', N'U') IS NOT NULL
+                    EXEC(N'IF NOT EXISTS (SELECT 1 FROM dbo.exchange_rates) DROP TABLE dbo.exchange_rates;');
+
+                IF OBJECT_ID(N'dbo.payment_orders', N'U') IS NOT NULL
+                   AND COL_LENGTH('dbo.payment_orders', 'amount_irt') IS NOT NULL
+                    EXEC(N'IF NOT EXISTS (SELECT 1 FROM dbo.payment_orders) DROP TABLE dbo.payment_orders;');
+
+                IF OBJECT_ID(N'dbo.payment_orders', N'U') IS NULL
+                BEGIN
+                    CREATE TABLE dbo.payment_orders (
+                        id BIGINT IDENTITY(1,1) PRIMARY KEY,
+                        user_id INT NOT NULL,
+                        package_id INT NOT NULL,
+                        credit_amount BIGINT NOT NULL,
+                        duration_months INT NOT NULL,
+                        price_usd DECIMAL(18,4) NOT NULL,
+                        currency NVARCHAR(10) NOT NULL DEFAULT N'USD',
+                        status NVARCHAR(40) NOT NULL DEFAULT N'pending',
+                        gateway NVARCHAR(80) NULL,
+                        authority NVARCHAR(200) NULL,
+                        reference_id NVARCHAR(200) NULL,
+                        paid_at NVARCHAR(80) NULL,
+                        credited_at NVARCHAR(80) NULL,
+                        created_at NVARCHAR(80) NOT NULL,
+                        updated_at NVARCHAR(80) NOT NULL,
+                        CONSTRAINT FK_payment_orders_users FOREIGN KEY (user_id) REFERENCES dbo.users(id),
+                        CONSTRAINT FK_payment_orders_packages FOREIGN KEY (package_id) REFERENCES dbo.ai_credit_packages(id),
+                        CONSTRAINT CK_payment_orders_values CHECK (
+                            credit_amount > 0 AND duration_months > 0 AND price_usd >= 0
+                        )
+                    );
+                END;
+                """
+            )
+        )
+
+        conn.execute(
+            text(
+                """
                 IF OBJECT_ID(N'dbo.activity_logs', N'U') IS NULL
                 BEGIN
                     CREATE TABLE dbo.activity_logs (
@@ -722,7 +936,20 @@ def init_db() -> None:
                         updated_at NVARCHAR(80) NOT NULL,
                         approved_at NVARCHAR(80) NULL
                     );
-                END
+                END;
+
+                IF COL_LENGTH('dbo.knowledge_documents', 'module_id') IS NULL
+                    ALTER TABLE dbo.knowledge_documents ADD module_id INT NULL;
+
+                EXEC(N'
+                    UPDATE dbo.knowledge_documents
+                    SET module_id = (SELECT TOP 1 id FROM dbo.modules WHERE code = N''accounting'')
+                    WHERE module_id IS NULL AND category LIKE N''حسابداری%'';
+
+                    UPDATE dbo.knowledge_documents
+                    SET module_id = (SELECT TOP 1 id FROM dbo.modules WHERE code = N''system'')
+                    WHERE module_id IS NULL;
+                ');
                 """
             )
         )
@@ -857,6 +1084,7 @@ def init_db() -> None:
                             answer,
                             category,
                             keywords_text,
+                            module_id,
                             priority,
                             is_active,
                             created_at,
@@ -866,6 +1094,7 @@ def init_db() -> None:
                             :answer,
                             :category,
                             :keywords_text,
+                            (SELECT TOP 1 id FROM dbo.modules WHERE code = N'accounting'),
                             :priority,
                             :is_active,
                             :created_at,
@@ -903,20 +1132,47 @@ def json_response(
     unanswered_parts: Optional[List[str]] = None,
     preserve_context: bool = False,
     awaiting_clarification_detail: bool = False,
+    support_clarification_round: int = 0,
+    support_clarification_context: str = "",
     status_code: int = 200,
 ):
+    def safe_text_list(values):
+        return [
+            clean_value
+            for value in values or []
+            if (clean_value := KnowledgeAnswerService._sanitize_public_text(value))
+        ]
+
+    safe_answers = safe_text_list(answers)
+    safe_sources = []
+    for source in sources or []:
+        if not isinstance(source, dict):
+            continue
+        safe_sources.append(
+            {
+                key: value
+                for key, value in source.items()
+                if key not in {"id", "source_id", "record_id"}
+            }
+        )
     return (
         jsonify(
             {
-                "answers": answers,
-                "matched_questions": matched_questions or [],
-                "categories": categories or [],
-                "suggestions": suggestions or [],
-                "sources": sources or [],
-                "answered_parts": answered_parts or [],
-                "unanswered_parts": unanswered_parts or [],
+                "answers": safe_answers,
+                "matched_questions": safe_text_list(matched_questions),
+                "categories": safe_text_list(categories),
+                "suggestions": safe_text_list(suggestions),
+                "sources": safe_sources,
+                "answered_parts": safe_text_list(answered_parts),
+                "unanswered_parts": safe_text_list(unanswered_parts),
                 "preserve_context": bool(preserve_context),
                 "awaiting_clarification_detail": bool(awaiting_clarification_detail),
+                "support_clarification_round": max(
+                    0, min(2, int(support_clarification_round or 0))
+                ),
+                "support_clarification_context": str(
+                    support_clarification_context or ""
+                )[:4000],
             }
         ),
         status_code,
@@ -975,6 +1231,128 @@ def support_manager_required_page(view_func):
         return view_func(*args, **kwargs)
 
     return wrapped
+
+
+def commerce_staff_required_page(view_func):
+    @wraps(view_func)
+    def wrapped(*args, **kwargs):
+        if not session.get("logged_in"):
+            return redirect(url_for("login"))
+
+        if session.get("role") not in ["admin", "sales"]:
+            flash("شما دسترسی لازم برای مشاهده بخش فروش را ندارید.", "error")
+            return redirect(url_for("home"))
+
+        return view_func(*args, **kwargs)
+
+    return wrapped
+
+
+def get_active_modules():
+    return db_fetchall(
+        """
+        SELECT id, code, name, keywords_text
+        FROM dbo.modules
+        WHERE is_active = 1
+        ORDER BY id ASC
+        """
+    )
+
+
+def get_user_module_access(user_id: int):
+    return db_fetchall(
+        """
+        SELECT
+            modules.id,
+            modules.code,
+            modules.name,
+            access.can_use_offline,
+            access.can_use_online
+        FROM dbo.user_module_access AS access
+        INNER JOIN dbo.modules AS modules ON modules.id = access.module_id
+        WHERE access.user_id = :user_id
+          AND modules.is_active = 1
+        ORDER BY modules.id ASC
+        """,
+        {"user_id": user_id},
+    )
+
+
+def detect_requested_modules(question: str, modules):
+    normalized_question = normalize_text(question)
+    detected = []
+    for module in modules:
+        terms = [str(module.get("name") or "").strip()]
+        terms.extend(
+            line.strip()
+            for line in str(module.get("keywords_text") or "").splitlines()
+            if line.strip()
+        )
+        if any(
+            normalize_text(term) in normalized_question
+            for term in terms
+            if normalize_text(term)
+        ):
+            detected.append(module)
+    return detected
+
+
+def get_chat_access_context(user_id: int):
+    modules = [dict(row) for row in get_active_modules()]
+    access_rows = [dict(row) for row in get_user_module_access(user_id)]
+    offline_ids = {
+        int(row["id"])
+        for row in access_rows
+        if bool(row.get("can_use_offline"))
+    }
+    online_ids = {
+        int(row["id"])
+        for row in access_rows
+        if bool(row.get("can_use_online"))
+    }
+    return {
+        "modules": modules,
+        "offline_ids": offline_ids,
+        "online_ids": online_ids,
+    }
+
+
+def build_module_access_denied_answer(module_names):
+    names = "، ".join(dict.fromkeys(str(name) for name in module_names if name))
+    return (
+        f"ماژول {names} در حساب شما فعال نیست، بنابراین نمی‌توانم درباره آن "
+        "راهنمایی ارائه کنم. برای فعال‌سازی این ماژول با مدیر سیستم یا واحد فروش "
+        f"مدریک تماس بگیرید.\nتلفن: {os.getenv('SALES_PHONE', '021-91303360')}"
+    )
+
+
+def resolve_module_id(category: str, title: str = ""):
+    modules = [dict(row) for row in get_active_modules()]
+    detected = detect_requested_modules(f"{category} {title}", modules)
+    if detected:
+        return int(detected[0]["id"])
+    for module in modules:
+        if module.get("code") == "system":
+            return int(module["id"])
+    return int(modules[0]["id"]) if modules else None
+
+
+def get_user_credit_account(user_id: int):
+    return db_fetchone(
+        """
+        SELECT
+            user_id,
+            balance,
+            reserved_balance,
+            total_purchased,
+            total_consumed,
+            online_enabled,
+            updated_at
+        FROM dbo.ai_credit_accounts
+        WHERE user_id = :user_id
+        """,
+        {"user_id": user_id},
+    )
 
 
 def get_user_by_username(username: str):
@@ -1955,7 +2333,8 @@ def change_password():
 @app.route("/home", methods=["GET"])
 @login_required_page
 def home():
-    return render_template("index.html")
+    credit_account = get_user_credit_account(int(session.get("user_id") or 0))
+    return render_template("index.html", credit_account=credit_account)
 SUPPORT_TICKET_URL = "https://s2.raveshcrm.ir/login.aspx?domain=medrik"
 
 
@@ -2115,6 +2494,55 @@ def ticket_fallback_response(raw_question: str, normalized_question: str):
     )
 
 
+def support_clarification_response(
+    question_context: str,
+    clarification_round: int,
+    allowed_module_ids,
+):
+    candidate_titles = []
+    try:
+        matches = faq_vector_engine.find_matches(
+            question_context,
+            limit=3,
+            allowed_module_ids=sorted(allowed_module_ids),
+        )
+        top_score = float(matches[0].get("score") or 0.0) if matches else 0.0
+        if top_score >= float(os.getenv("KNOWLEDGE_RETRIEVAL_MIN_SCORE", "0.43")):
+            candidate_titles = [
+                str(item.get("title") or "").strip()
+                for item in matches
+                if str(item.get("title") or "").strip()
+                and float(item.get("score") or 0.0) >= top_score - 0.10
+            ]
+    except Exception:
+        app.logger.exception("Failed to prepare clarification candidates")
+
+    next_round = min(2, int(clarification_round or 0) + 1)
+    try:
+        reply = ai_engine.generate_support_clarifying_question(
+            question_context,
+            candidate_titles=candidate_titles,
+            clarification_round=next_round,
+        )
+    except Exception:
+        app.logger.exception("Failed to generate support clarification")
+        reply = ""
+    if not reply:
+        reply = (
+            "لطفاً نام ماژول، کاری که می‌خواهید انجام دهید و متن دقیق خطا "
+            "یا نتیجه‌ای را که می‌بینید بنویسید."
+        )
+
+    return json_response(
+        answers=[reply],
+        matched_questions=candidate_titles,
+        categories=["نیازمند توضیح بیشتر"],
+        preserve_context=True,
+        support_clarification_round=next_round,
+        support_clarification_context=question_context,
+    )
+
+
 @app.route("/ask", methods=["POST"])
 @login_required_api
 
@@ -2131,6 +2559,20 @@ def ask():
     awaiting_clarification_detail = str(
         data.get("awaiting_clarification_detail") or ""
     ).strip().lower() in {"1", "true", "yes"}
+    try:
+        support_clarification_round = max(
+            0,
+            min(2, int(data.get("support_clarification_round") or 0)),
+        )
+    except (TypeError, ValueError):
+        support_clarification_round = 0
+    support_clarification_context = str(
+        data.get("support_clarification_context") or ""
+    ).strip()[:4000]
+    max_clarification_rounds = max(
+        1,
+        min(3, int(os.getenv("SUPPORT_CLARIFICATION_MAX_ROUNDS", "2"))),
+    )
 
     if not raw_question:
         return json_response(
@@ -2138,14 +2580,41 @@ def ask():
             status_code=400
         )
 
-    normalized_question = normalize_text(raw_question)
+    effective_question = raw_question
+    if support_clarification_round and support_clarification_context:
+        effective_question = (
+            f"{support_clarification_context}\n"
+            f"توضیح تکمیلی کاربر: {raw_question}"
+        )
+    normalized_question = normalize_text(effective_question)
 
-    if previous_answer and (
+    access_context = get_chat_access_context(int(session.get("user_id") or 0))
+    requested_modules = detect_requested_modules(
+        effective_question,
+        access_context["modules"],
+    )
+    denied_modules = [
+        module
+        for module in requested_modules
+        if int(module["id"]) not in access_context["offline_ids"]
+    ]
+    if denied_modules:
+        return json_response(
+            answers=[
+                build_module_access_denied_answer(
+                    [module["name"] for module in denied_modules]
+                )
+            ],
+            categories=["محدودیت دسترسی ماژول"],
+            status_code=403,
+        )
+
+    if support_clarification_round == 0 and previous_answer and (
         is_clarification_request(raw_question)
         or awaiting_clarification_detail
     ):
         return clarification_response(
-            raw_question,
+            effective_question,
             previous_question,
             previous_answer,
             was_awaiting_detail=awaiting_clarification_detail,
@@ -2163,7 +2632,7 @@ def ask():
     # تشخیص نوع پیام با AI Router
     try:
         route_result = ai_engine.route_message(
-            raw_question,
+            effective_question,
             previous_question=previous_question,
             previous_answer=previous_answer,
         )
@@ -2174,6 +2643,8 @@ def ask():
         route_confidence = route_result.get("confidence", 0.0)
 
         if (
+            support_clarification_round == 0
+            and
             message_type == "clarification_request"
             and route_confidence >= 0.65
             and previous_answer
@@ -2185,7 +2656,11 @@ def ask():
                 was_awaiting_detail=False,
             )
 
-        if message_type == "smalltalk" and route_confidence >= 0.70:
+        if (
+            support_clarification_round == 0
+            and message_type == "smalltalk"
+            and route_confidence >= 0.70
+        ):
             try:
                 reply = ai_engine.generate_smalltalk_reply(
                     raw_question
@@ -2212,18 +2687,11 @@ def ask():
                     preserve_context=bool(previous_answer),
                 )
 
-        if message_type == "unclear" and route_confidence >= 0.50:
-            return json_response(
-                answers=[
-                    "متوجه نشدم دقیقاً کدام بخش برای شما درست کار نمی‌کند. "
-                    "لطفاً نام ماژول، کاری که انجام می‌دهید و متن خطا را بنویسید."
-                ],
-                matched_questions=[],
-                categories=["نیازمند توضیح بیشتر"],
-                preserve_context=bool(previous_answer),
-            )
-
-        if message_type == "out_of_scope" and route_confidence >= 0.65:
+        if (
+            support_clarification_round == 0
+            and message_type == "out_of_scope"
+            and route_confidence >= 0.65
+        ):
             return json_response(
                 answers=[
                     "من برای پاسخ‌گویی درباره نرم‌افزار و خدمات مدریک طراحی شده‌ام. "
@@ -2261,7 +2729,7 @@ def ask():
     # پاسخ‌های سریع مثل سلام
     quick_answer = get_exact_or_quick_reply(
         normalized_question
-    )
+    ) if support_clarification_round == 0 else None
 
     if quick_answer:
         return json_response(
@@ -2270,25 +2738,93 @@ def ask():
             categories=["عمومی"],
         )
 
+    credit_exhausted = False
     try:
-        knowledge_result = knowledge_answer_service.answer(raw_question)
+        credit_account = get_user_credit_account(
+            int(session.get("user_id") or 0)
+        )
+        requested_ids = {int(module["id"]) for module in requested_modules}
+        online_scope_ids = requested_ids or access_context["online_ids"]
+        paid_ai_ready = bool(
+            os.getenv("AI_MODE", "offline").strip().lower()
+            in {"auto", "online"}
+            and os.getenv("AI_BILLING_READY", "0") == "1"
+        )
+        has_online_scope = bool(
+            online_scope_ids
+            and online_scope_ids.issubset(access_context["online_ids"])
+        )
+        credit_exhausted = bool(
+            paid_ai_ready
+            and credit_account
+            and bool(credit_account["online_enabled"])
+            and has_online_scope
+            and available_credit(
+                credit_account["balance"],
+                credit_account["reserved_balance"],
+            ) <= 0
+        )
+        online_allowed = bool(
+            paid_ai_ready
+            and credit_account
+            and bool(credit_account["online_enabled"])
+            and not credit_exhausted
+            and has_online_scope
+        )
+        with ai_engine.online_access(online_allowed):
+            knowledge_result = knowledge_answer_service.answer(
+                effective_question,
+                allowed_module_ids=sorted(access_context["offline_ids"]),
+            )
     except Exception:
         app.logger.exception("Grounded knowledge answer failed")
         knowledge_result = None
 
+    if not knowledge_result and credit_exhausted:
+        return json_response(
+            answers=[
+                credit_exhausted_message(
+                    os.getenv("SALES_PHONE", "021-91303360")
+                )
+            ],
+            categories=["اعتبار هوش مصنوعی"],
+        )
+
+    if (
+        not knowledge_result
+        and message_type == "general_accounting"
+        and route_confidence >= 0.70
+    ):
+        general_result = ai_engine.generate_general_accounting_reply(effective_question)
+        if (
+            general_result.get("answer")
+            and float(general_result.get("confidence") or 0.0) >= 0.70
+        ):
+            return json_response(
+                answers=[
+                    "پاسخ عمومی حسابداری:\n\n"
+                    + general_result["answer"]
+                ],
+                categories=["دانش عمومی حسابداری"],
+            )
+
     if not knowledge_result:
-        return ticket_fallback_response(raw_question, normalized_question)
+        if support_clarification_round >= max_clarification_rounds:
+            return ticket_fallback_response(
+                effective_question,
+                normalized_question,
+            )
+        return support_clarification_response(
+            effective_question,
+            support_clarification_round,
+            access_context["offline_ids"],
+        )
 
     answer_text = knowledge_result["answer"]
     unanswered_parts = knowledge_result.get("unanswered_parts") or []
 
     if unanswered_parts:
         missing_text = "\n".join(f"• {item}" for item in unanswered_parts)
-        answer_text += (
-            "\n\nبرای بخش‌های زیر پاسخ تأییدشده‌ای پیدا نکردم:\n"
-            f"{missing_text}\n\n"
-            + build_human_support_answer(raw_question)
-        )
         for missing_part in unanswered_parts:
             try:
                 queue_knowledge_candidate(
@@ -2298,6 +2834,42 @@ def ask():
             except Exception:
                 app.logger.exception("Failed to queue partial knowledge gap")
                 get_db().rollback()
+
+        if support_clarification_round >= max_clarification_rounds:
+            answer_text += (
+                "\n\nبرای بخش‌های زیر هنوز پاسخ قابل‌اعتمادی پیدا نکردم:\n"
+                f"{missing_text}\n\n"
+                + build_human_support_answer(raw_question)
+            )
+        else:
+            next_round = min(
+                max_clarification_rounds,
+                support_clarification_round + 1,
+            )
+            try:
+                followup = ai_engine.generate_support_clarifying_question(
+                    effective_question,
+                    candidate_titles=unanswered_parts,
+                    clarification_round=next_round,
+                )
+            except Exception:
+                followup = ""
+            answer_text += (
+                "\n\nبرای پاسخ دقیق‌تر به این بخش‌ها اطلاعات بیشتری لازم دارم:\n"
+                f"{missing_text}\n\n"
+                + (followup or "لطفاً نام ماژول و مرحله‌ای را که در آن هستید بنویسید.")
+            )
+            return json_response(
+                answers=[answer_text],
+                matched_questions=knowledge_result.get("matched_questions"),
+                categories=[knowledge_result.get("category") or "پایگاه دانش"],
+                sources=knowledge_result.get("sources"),
+                answered_parts=knowledge_result.get("answered_parts"),
+                unanswered_parts=unanswered_parts,
+                preserve_context=True,
+                support_clarification_round=next_round,
+                support_clarification_context=effective_question,
+            )
 
     return json_response(
         answers=[answer_text],
@@ -2473,6 +3045,7 @@ def admin_faq():
                 answer,
                 category,
                 keywords_text,
+                module_id,
                 priority,
                 is_active,
                 created_at,
@@ -2484,6 +3057,7 @@ def admin_faq():
                 :answer,
                 :category,
                 :keywords_text,
+                :module_id,
                 :priority,
                 :is_active,
                 :created_at,
@@ -2495,6 +3069,7 @@ def admin_faq():
                 "answer": answer,
                 "category": category,
                 "keywords_text": keywords_text,
+                "module_id": resolve_module_id(category, question),
                 "priority": priority,
                 "is_active": 1,
                 "created_at": now,
@@ -2611,6 +3186,7 @@ def edit_faq(faq_id):
             answer = :answer,
             category = :category,
             keywords_text = :keywords_text,
+            module_id = :module_id,
             priority = :priority,
             updated_at = :updated_at
         WHERE id = :faq_id
@@ -2620,6 +3196,7 @@ def edit_faq(faq_id):
             "answer": answer,
             "category": category,
             "keywords_text": keywords_text,
+            "module_id": resolve_module_id(category, question),
             "priority": priority,
             "updated_at": to_iso(utc_now()),
             "faq_id": faq_id,
@@ -2711,6 +3288,7 @@ def admin_knowledge():
                 title,
                 content,
                 category,
+                module_id,
                 source_type,
                 source_reference,
                 version,
@@ -2727,6 +3305,7 @@ def admin_knowledge():
                 :title,
                 :content,
                 :category,
+                :module_id,
                 :source_type,
                 :source_reference,
                 :version,
@@ -2743,6 +3322,7 @@ def admin_knowledge():
                 "title": title,
                 "content": content,
                 "category": category,
+                "module_id": resolve_module_id(category, title),
                 "source_type": source_type,
                 "source_reference": source_reference or None,
                 "version": version or None,
@@ -2812,6 +3392,7 @@ def edit_knowledge_document(document_id):
             title = :title,
             content = :content,
             category = :category,
+            module_id = :module_id,
             source_type = :source_type,
             source_reference = :source_reference,
             version = :version,
@@ -2822,6 +3403,7 @@ def edit_knowledge_document(document_id):
             "title": title,
             "content": content,
             "category": category,
+            "module_id": resolve_module_id(category, title),
             "source_type": source_type,
             "source_reference": source_reference or None,
             "version": version or None,
@@ -2904,13 +3486,13 @@ def approve_knowledge_candidate(candidate_id):
     result = db_execute(
         """
         INSERT INTO dbo.knowledge_documents (
-            title, content, category, source_type, source_reference, version,
+            title, content, category, module_id, source_type, source_reference, version,
             is_active, approval_status, created_by, approved_by,
             created_at, updated_at, approved_at
         )
         OUTPUT INSERTED.id
         VALUES (
-            :title, :content, :category, N'unanswered_review',
+            :title, :content, :category, :module_id, N'unanswered_review',
             :source_reference, NULL, 1, N'approved',
             :user_id, :user_id, :created_at, :updated_at, :approved_at
         )
@@ -2919,6 +3501,7 @@ def approve_knowledge_candidate(candidate_id):
             "title": title,
             "content": content,
             "category": category,
+            "module_id": resolve_module_id(category, title),
             "source_reference": f"candidate:{candidate_id}",
             "user_id": int(session.get("user_id")) if session.get("user_id") else None,
             "created_at": now,
@@ -2979,10 +3562,10 @@ def admin_users():
         full_name = str(request.form.get("full_name", "")).strip()
         email = str(request.form.get("email", "")).strip()
         password = str(request.form.get("password", "")).strip()
-        role = str(request.form.get("role", "support_agent")).strip()
+        role = str(request.form.get("role", "customer")).strip()
 
         if role not in USER_ROLE_LABELS:
-            role = "support_agent"
+            role = "customer"
 
         if not username or not password:
             flash("نام کاربری و رمز عبور الزامی هستند.", "error")
@@ -3068,6 +3651,50 @@ def admin_users():
 
         new_user_id = int(result.scalar() or 0)
 
+        db_execute(
+            """
+            INSERT INTO dbo.ai_credit_accounts (
+                user_id,
+                balance,
+                reserved_balance,
+                total_purchased,
+                total_consumed,
+                online_enabled,
+                updated_at
+            ) VALUES (
+                :user_id, 0, 0, 0, 0, 0, :updated_at
+            )
+            """,
+            {"user_id": new_user_id, "updated_at": to_iso(utc_now())},
+        )
+
+        db_execute(
+            """
+            INSERT INTO dbo.user_module_access (
+                user_id,
+                module_id,
+                can_use_offline,
+                can_use_online,
+                created_at,
+                updated_at
+            )
+            SELECT
+                :user_id,
+                id,
+                1,
+                0,
+                :created_at,
+                :updated_at
+            FROM dbo.modules
+            WHERE code = N'accounting'
+            """,
+            {
+                "user_id": new_user_id,
+                "created_at": to_iso(utc_now()),
+                "updated_at": to_iso(utc_now()),
+            },
+        )
+
         db_commit()
 
         record_activity(
@@ -3083,20 +3710,40 @@ def admin_users():
     rows = db_fetchall(
         """
         SELECT
-            id,
-            username,
-            full_name,
-            email,
-            role,
-            is_active,
-            failed_login_attempts,
-            locked_until,
-            last_login_at,
-            created_at
-        FROM dbo.users
-        ORDER BY is_active DESC, id DESC
+            users.id,
+            users.username,
+            users.full_name,
+            users.email,
+            users.role,
+            users.is_active,
+            users.failed_login_attempts,
+            users.locked_until,
+            users.last_login_at,
+            users.created_at,
+            COALESCE(credits.balance, 0) AS credit_balance,
+            COALESCE(credits.reserved_balance, 0) AS reserved_credit,
+            COALESCE(credits.online_enabled, 0) AS online_enabled
+        FROM dbo.users AS users
+        LEFT JOIN dbo.ai_credit_accounts AS credits ON credits.user_id = users.id
+        ORDER BY users.is_active DESC, users.id DESC
         """
     )
+
+    modules = [dict(row) for row in get_active_modules()]
+    access_rows = db_fetchall(
+        """
+        SELECT user_id, module_id, can_use_offline, can_use_online
+        FROM dbo.user_module_access
+        """
+    )
+    access_by_user = {}
+    for access in access_rows:
+        access_by_user.setdefault(int(access["user_id"]), {})[
+            int(access["module_id"])
+        ] = {
+            "offline": bool(access["can_use_offline"]),
+            "online": bool(access["can_use_online"]),
+        }
 
     users = []
 
@@ -3119,6 +3766,10 @@ def admin_users():
                 "locked_until": format_datetime(row["locked_until"]),
                 "last_login_at": format_datetime(row["last_login_at"]),
                 "created_at": format_datetime(row["created_at"]),
+                "credit_balance": int(row["credit_balance"] or 0),
+                "reserved_credit": int(row["reserved_credit"] or 0),
+                "online_enabled": int(row["online_enabled"] or 0),
+                "module_access": access_by_user.get(int(row["id"]), {}),
             }
         )
 
@@ -3126,6 +3777,7 @@ def admin_users():
         "admin_users.html",
         users=users,
         role_options=USER_ROLE_LABELS,
+        modules=modules,
     )
 
 
@@ -3304,6 +3956,352 @@ def reset_user_password(user_id):
 
     flash("رمز عبور کاربر با موفقیت تغییر کرد.", "success")
     return redirect(url_for("admin_users"))
+
+
+@app.route("/admin/users/<int:user_id>/modules", methods=["POST"])
+@admin_required_page
+def update_user_modules(user_id):
+    user_row = db_fetchone(
+        "SELECT TOP 1 id FROM dbo.users WHERE id = :user_id",
+        {"user_id": user_id},
+    )
+    if not user_row:
+        flash("کاربر موردنظر پیدا نشد.", "error")
+        return redirect(url_for("admin_users"))
+
+    modules = get_active_modules()
+    now = to_iso(utc_now())
+    db_execute(
+        "DELETE FROM dbo.user_module_access WHERE user_id = :user_id",
+        {"user_id": user_id},
+    )
+
+    selected_codes = []
+    for module in modules:
+        module_id = int(module["id"])
+        can_use_offline = request.form.get(f"offline_{module_id}") == "1"
+        can_use_online = request.form.get(f"online_{module_id}") == "1"
+        if can_use_online:
+            can_use_offline = True
+        if not can_use_offline:
+            continue
+        db_execute(
+            """
+            INSERT INTO dbo.user_module_access (
+                user_id, module_id, can_use_offline, can_use_online,
+                created_at, updated_at
+            ) VALUES (
+                :user_id, :module_id, :can_use_offline, :can_use_online,
+                :created_at, :updated_at
+            )
+            """,
+            {
+                "user_id": user_id,
+                "module_id": module_id,
+                "can_use_offline": 1,
+                "can_use_online": 1 if can_use_online else 0,
+                "created_at": now,
+                "updated_at": now,
+            },
+        )
+        selected_codes.append(
+            f'{module["code"]}:{"online" if can_use_online else "offline"}'
+        )
+
+    db_commit()
+    record_activity(
+        action="user_modules_updated",
+        entity_type="user",
+        entity_id=user_id,
+        details=",".join(selected_codes) or "no modules",
+    )
+    flash("دسترسی ماژول های کاربر به روز شد.", "success")
+    return redirect(url_for("admin_users"))
+
+
+@app.route("/admin/users/<int:user_id>/credits", methods=["POST"])
+@commerce_staff_required_page
+def adjust_user_credits(user_id):
+    try:
+        amount = int(str(request.form.get("amount", "0")).strip())
+    except ValueError:
+        amount = 0
+    description = str(request.form.get("description", "")).strip()[:500]
+    online_enabled = request.form.get("online_enabled") == "1"
+
+    if amount == 0:
+        flash("مقدار تغییر اعتبار باید بیشتر یا کمتر از صفر باشد.", "error")
+        return redirect(url_for("admin_users"))
+    if amount < 0 and session.get("role") != "admin":
+        flash("فقط مدیر سیستم می تواند اعتبار را کاهش دهد.", "error")
+        return redirect(url_for("admin_users"))
+
+    connection = get_db()
+    account = connection.execute(
+        text(
+            """
+            SELECT user_id, balance
+            FROM dbo.ai_credit_accounts WITH (UPDLOCK, ROWLOCK)
+            WHERE user_id = :user_id
+            """
+        ),
+        {"user_id": user_id},
+    ).mappings().fetchone()
+    if not account:
+        flash("کیف اعتبار این کاربر پیدا نشد.", "error")
+        return redirect(url_for("admin_users"))
+
+    balance_before = int(account["balance"] or 0)
+    balance_after = balance_before + amount
+    if balance_after < 0:
+        flash("موجودی کاربر نمی تواند منفی شود.", "error")
+        connection.rollback()
+        return redirect(url_for("admin_users"))
+
+    now = to_iso(utc_now())
+    connection.execute(
+        text(
+            """
+            UPDATE dbo.ai_credit_accounts
+            SET
+                balance = :balance,
+                total_purchased = total_purchased + :purchased_amount,
+                online_enabled = :online_enabled,
+                updated_at = :updated_at
+            WHERE user_id = :user_id
+            """
+        ),
+        {
+            "balance": balance_after,
+            "purchased_amount": max(0, amount),
+            "online_enabled": 1 if online_enabled else 0,
+            "updated_at": now,
+            "user_id": user_id,
+        },
+    )
+    result = connection.execute(
+        text(
+            """
+            INSERT INTO dbo.ai_credit_transactions (
+                user_id, transaction_type, amount, balance_before,
+                balance_after, description, created_by, created_at
+            )
+            OUTPUT INSERTED.id
+            VALUES (
+                :user_id, :transaction_type, :amount, :balance_before,
+                :balance_after, :description, :created_by, :created_at
+            )
+            """
+        ),
+        {
+            "user_id": user_id,
+            "transaction_type": "manual_credit" if amount > 0 else "manual_debit",
+            "amount": amount,
+            "balance_before": balance_before,
+            "balance_after": balance_after,
+            "description": description or "تنظیم دستی اعتبار",
+            "created_by": int(session.get("user_id") or 0) or None,
+            "created_at": now,
+        },
+    )
+    transaction_id = int(result.scalar() or 0)
+    connection.commit()
+
+    record_activity(
+        action="ai_credit_adjusted",
+        entity_type="ai_credit",
+        entity_id=transaction_id,
+        details=f"user_id={user_id}, amount={amount}, balance={balance_after}",
+    )
+    flash("اعتبار کاربر با موفقیت به روز شد.", "success")
+    return redirect(url_for("admin_users"))
+
+
+@app.route("/admin/commerce", methods=["GET"])
+@commerce_staff_required_page
+def admin_commerce():
+    package_rows = db_fetchall(
+        """
+        SELECT id, name, description, credit_amount, duration_months,
+               price_usd, is_active,
+               created_at, updated_at
+        FROM dbo.ai_credit_packages
+        ORDER BY is_active DESC, id DESC
+        """
+    )
+    packages = []
+    for row in package_rows:
+        item = dict(row)
+        item["price_toman"] = int(
+            Decimal(str(item["price_usd"])) * FIXED_USD_TO_TOMAN
+        )
+        packages.append(item)
+
+    orders = db_fetchall(
+        """
+        SELECT TOP 300
+            orders.id, orders.user_id, users.username, packages.name AS package_name,
+            orders.credit_amount, orders.duration_months, orders.price_usd,
+            orders.status, orders.reference_id,
+            orders.created_at, orders.paid_at
+        FROM dbo.payment_orders AS orders
+        INNER JOIN dbo.users AS users ON users.id = orders.user_id
+        INNER JOIN dbo.ai_credit_packages AS packages ON packages.id = orders.package_id
+        ORDER BY orders.id DESC
+        """
+    )
+    transactions = db_fetchall(
+        """
+        SELECT TOP 300
+            tx.id, tx.user_id, users.username, tx.transaction_type,
+            tx.amount, tx.balance_before, tx.balance_after,
+            tx.description, tx.created_at
+        FROM dbo.ai_credit_transactions AS tx
+        INNER JOIN dbo.users AS users ON users.id = tx.user_id
+        ORDER BY tx.id DESC
+        """
+    )
+    return render_template(
+        "admin_commerce.html",
+        packages=packages,
+        orders=orders,
+        transactions=transactions,
+        payment_enabled=payment_provider.enabled,
+    )
+
+
+@app.route("/admin/commerce/packages", methods=["POST"])
+@admin_required_page
+def create_credit_package():
+    name = str(request.form.get("name", "")).strip()[:150]
+    description = str(request.form.get("description", "")).strip()[:500]
+    try:
+        credit_amount = int(str(request.form.get("credit_amount", "0")).strip())
+        duration_months = int(str(request.form.get("duration_months", "0")).strip())
+        price_usd = Decimal(str(request.form.get("price_usd", "0")).strip())
+    except (InvalidOperation, ValueError):
+        credit_amount = 0
+        duration_months = 0
+        price_usd = Decimal("-1")
+    if (
+        not name
+        or credit_amount <= 0
+        or duration_months <= 0
+        or not price_usd.is_finite()
+        or price_usd < 0
+    ):
+        flash("نام، مدت اشتراک، مقدار توکن و قیمت دلاری معتبر الزامی است.", "error")
+        return redirect(url_for("admin_commerce"))
+
+    now = to_iso(utc_now())
+    result = db_execute(
+        """
+        INSERT INTO dbo.ai_credit_packages (
+            name, description, credit_amount, duration_months, price_usd,
+            is_active, created_at, updated_at
+        )
+        OUTPUT INSERTED.id
+        VALUES (
+            :name, :description, :credit_amount, :duration_months, :price_usd,
+            1, :created_at, :updated_at
+        )
+        """,
+        {
+            "name": name,
+            "description": description or None,
+            "credit_amount": credit_amount,
+            "duration_months": duration_months,
+            "price_usd": str(price_usd),
+            "created_at": now,
+            "updated_at": now,
+        },
+    )
+    package_id = int(result.scalar() or 0)
+    db_commit()
+    record_activity(
+        action="ai_package_created",
+        entity_type="ai_package",
+        entity_id=package_id,
+        details=f"tokens={credit_amount}, months={duration_months}, usd={price_usd}",
+    )
+    flash("بسته اعتبار جدید ثبت شد.", "success")
+    return redirect(url_for("admin_commerce"))
+
+
+@app.route("/admin/commerce/packages/<int:package_id>/toggle", methods=["POST"])
+@admin_required_page
+def toggle_credit_package(package_id):
+    row = db_fetchone(
+        "SELECT TOP 1 is_active FROM dbo.ai_credit_packages WHERE id = :id",
+        {"id": package_id},
+    )
+    if not row:
+        flash("بسته موردنظر پیدا نشد.", "error")
+        return redirect(url_for("admin_commerce"))
+    new_status = 0 if int(row["is_active"] or 0) else 1
+    db_execute(
+        """
+        UPDATE dbo.ai_credit_packages
+        SET is_active = :is_active, updated_at = :updated_at
+        WHERE id = :id
+        """,
+        {
+            "is_active": new_status,
+            "updated_at": to_iso(utc_now()),
+            "id": package_id,
+        },
+    )
+    db_commit()
+    record_activity(
+        action="ai_package_toggled",
+        entity_type="ai_package",
+        entity_id=package_id,
+        details=f"is_active={new_status}",
+    )
+    flash("وضعیت بسته تغییر کرد.", "success")
+    return redirect(url_for("admin_commerce"))
+
+
+@app.route("/credits", methods=["GET"])
+@login_required_page
+def credit_store():
+    user_id = int(session.get("user_id") or 0)
+    account = get_user_credit_account(user_id)
+    rows = db_fetchall(
+        """
+        SELECT id, name, description, credit_amount, duration_months, price_usd
+        FROM dbo.ai_credit_packages
+        WHERE is_active = 1
+        ORDER BY price_usd ASC, id ASC
+        """
+    )
+    packages = []
+    for row in rows:
+        item = dict(row)
+        item["price_toman"] = int(
+            Decimal(str(item["price_usd"])) * FIXED_USD_TO_TOMAN
+        )
+        packages.append(item)
+    purchases = db_fetchall(
+        """
+        SELECT TOP 100
+            orders.id, packages.name AS package_name, orders.credit_amount,
+            orders.duration_months, orders.price_usd, orders.status,
+            orders.reference_id, orders.created_at, orders.paid_at
+        FROM dbo.payment_orders AS orders
+        INNER JOIN dbo.ai_credit_packages AS packages ON packages.id = orders.package_id
+        WHERE orders.user_id = :user_id
+        ORDER BY orders.id DESC
+        """,
+        {"user_id": user_id},
+    )
+    return render_template(
+        "credit_store.html",
+        account=account,
+        packages=packages,
+        purchases=purchases,
+        payment_enabled=payment_provider.enabled,
+    )
 
 
 @app.route("/admin/activity-log", methods=["GET"])

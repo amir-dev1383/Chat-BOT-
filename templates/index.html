@@ -567,12 +567,15 @@ html.light-mode body .question-chip:hover{
 
     .input-box input{
       flex:1;
-      height:40px;
+      min-width:0;
+      height:42px;
+      box-sizing:border-box;
       border:none;
       outline:none;
       background:transparent;
       color:#fff;
-      font-size:12px;
+      font-size:15px;
+      line-height:1.5;
       padding:0 10px;
     }
 
@@ -1218,6 +1221,19 @@ html.light-mode body .logout-btn{
       </div>
 
       <div class="sidebar-footer">
+        <a class="admin-report-btn" href="{{ url_for('credit_store') }}">
+          اعتبار هوش مصنوعی
+          {% if credit_account %}
+            ({{ credit_account.balance|int }})
+          {% endif %}
+        </a>
+
+        {% if session.get("role") in ["admin", "sales"] %}
+          <a class="admin-report-btn" href="{{ url_for('admin_commerce') }}">
+            مدیریت فروش و اعتبار
+          </a>
+        {% endif %}
+
         {% if session.get("role") in ["admin", "support_manager", "مدیر سیستم", "مدیر پشتیبانی"] %}
           <div class="admin-action-links">
             <a class="admin-report-btn" href="{{ url_for('feedback_report') }}">
@@ -1367,6 +1383,8 @@ let activeKey = "accounting";
       let previousQuestion = "";
       let previousBotAnswer = "";
       let awaitingClarificationDetail = false;
+      let supportClarificationRound = 0;
+      let supportClarificationContext = "";
 
       const input = document.getElementById("questionInput");
       const sendBtn = document.getElementById("sendBtn");
@@ -1826,7 +1844,9 @@ function renderTopicQuestions(groupKey, topicIndex) {
               question: question,
               previous_question: previousQuestion,
               previous_answer: previousBotAnswer,
-              awaiting_clarification_detail: awaitingClarificationDetail
+              awaiting_clarification_detail: awaitingClarificationDetail,
+              support_clarification_round: supportClarificationRound,
+              support_clarification_context: supportClarificationContext
             })
           });
 
@@ -1881,6 +1901,12 @@ function renderTopicQuestions(groupKey, topicIndex) {
               previousBotAnswer = answers.join("\n\n");
             }
             awaitingClarificationDetail = data.awaiting_clarification_detail === true;
+            supportClarificationRound = Number.isInteger(data.support_clarification_round)
+              ? data.support_clarification_round
+              : 0;
+            supportClarificationContext = typeof data.support_clarification_context === "string"
+              ? data.support_clarification_context
+              : "";
           } else {
             addMessage(
               "پاسخی برای نمایش دریافت نشد. این سؤال برای بررسی پشتیبانی ثبت شد.",
