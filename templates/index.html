@@ -3,6 +3,7 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <meta name="csrf-token" content="{{ csrf_token() }}" />
   <title>دستیار هوشمند مدریک</title>
 
   <style>
@@ -541,10 +542,84 @@ html.light-mode body .question-chip:hover{
 
     .typing{
       display:none;
-      flex-shrink:0;
-      padding:0 20px 8px;
-      font-size:11px;
-      color:#c1c7d1;
+      align-items:center;
+      justify-content:flex-end;
+      gap:8px;
+      padding:2px 0 10px;
+    }
+
+    .typing-mark{
+      width:25px;
+      height:25px;
+      display:flex;
+      align-items:center;
+      justify-content:center;
+      border-radius:9px;
+      background:linear-gradient(145deg, #ff922f, #ff6b00);
+      color:#fff;
+      font-size:9px;
+      font-weight:900;
+      box-shadow:0 7px 18px rgba(255,107,0,.22);
+    }
+
+    .typing-bubble{
+      height:32px;
+      min-width:54px;
+      display:flex;
+      align-items:center;
+      justify-content:center;
+      gap:5px;
+      padding:0 12px;
+      border:1px solid rgba(255,122,0,.18);
+      border-radius:14px 14px 5px 14px;
+      background:linear-gradient(180deg, rgba(255,122,0,.09), rgba(255,255,255,.025));
+      box-shadow:0 8px 24px rgba(0,0,0,.12);
+      backdrop-filter:blur(12px);
+    }
+
+    .typing-dot{
+      width:6px;
+      height:6px;
+      border-radius:50%;
+      background:#ff8a22;
+      opacity:.3;
+      animation:typingPulse 1.15s ease-in-out infinite;
+    }
+
+    .typing-dot:nth-child(2){ animation-delay:.16s; }
+    .typing-dot:nth-child(3){ animation-delay:.32s; }
+
+    @keyframes typingPulse{
+      0%, 60%, 100%{ transform:translateY(0) scale(.82); opacity:.28; }
+      30%{ transform:translateY(-3px) scale(1); opacity:1; }
+    }
+
+    .send-spinner{
+      width:16px;
+      height:16px;
+      display:block;
+      border-radius:50%;
+      border:2px solid rgba(255,255,255,.36);
+      border-top-color:#fff;
+      animation:sendSpin .72s linear infinite;
+    }
+
+    @keyframes sendSpin{
+      to{ transform:rotate(360deg); }
+    }
+
+    body.light-mode .typing-bubble,
+    html.light-mode body .typing-bubble{
+      background:#fff7ed;
+      border-color:rgba(255,122,0,.24);
+      box-shadow:0 8px 20px rgba(120,53,0,.08);
+    }
+
+    @media (prefers-reduced-motion: reduce){
+      .typing-dot,
+      .send-spinner{
+        animation-duration:1.8s;
+      }
     }
 
     .input-zone{
@@ -1185,9 +1260,16 @@ html.light-mode body .logout-btn{
             <div class="bubble">سلام. من دستیار هوشمند مدریک هستم.
 از دسته‌های سمت راست، سؤال‌های پرتکرار مدیریت سیستم مدریک را انتخاب کنید یا سؤال خود را مستقیم بنویسید.</div>
           </div>
-        </div>
 
-        <div class="typing" id="typing">در حال بررسی سؤال...</div>
+          <div class="typing" id="typing" role="status" aria-live="polite" aria-label="دستیار در حال آماده‌سازی پاسخ است">
+            <div class="typing-bubble" aria-hidden="true">
+              <span class="typing-dot"></span>
+              <span class="typing-dot"></span>
+              <span class="typing-dot"></span>
+            </div>
+            <div class="typing-mark" aria-hidden="true">M</div>
+          </div>
+        </div>
 
         <div class="input-zone">
           <div class="input-box">
@@ -1221,6 +1303,8 @@ html.light-mode body .logout-btn{
       </div>
 
       <div class="sidebar-footer">
+        {# Credit and sales UI is paused until the paid offering is ready. #}
+        {#
         <a class="admin-report-btn" href="{{ url_for('credit_store') }}">
           اعتبار هوش مصنوعی
           {% if credit_account %}
@@ -1233,6 +1317,7 @@ html.light-mode body .logout-btn{
             مدیریت فروش و اعتبار
           </a>
         {% endif %}
+        #}
 
         {% if session.get("role") in ["admin", "support_manager", "مدیر سیستم", "مدیر پشتیبانی"] %}
           <div class="admin-action-links">
@@ -1250,9 +1335,10 @@ html.light-mode body .logout-btn{
           </div>
         {% endif %}
 
-        <a class="logout-btn" href="{{ url_for('logout') }}">
-          خروج از حساب
-        </a>
+        <form class="logout-form" action="{{ url_for('logout') }}" method="post">
+          <input type="hidden" name="_csrf_token" value="{{ csrf_token() }}">
+          <button class="logout-btn" type="submit">خروج از حساب</button>
+        </form>
 
         <div class="mini-note">خروج مستقیم شما را به صفحه ورود برمی‌گرداند.</div>
       </div>
@@ -1402,6 +1488,15 @@ let activeKey = "accounting";
       const closeNotUsefulModalBtn = document.getElementById("closeNotUsefulModal");
       const notUsefulModalBg = document.getElementById("notUsefulModalBg");
 
+      function scrollChatToBottom(behavior = "smooth") {
+        requestAnimationFrame(function () {
+          chatMessages.scrollTo({
+            top: chatMessages.scrollHeight,
+            behavior: behavior
+          });
+        });
+      }
+
       function applyTheme(theme) {
         const isLight = theme === "light";
         document.documentElement.classList.toggle("light-mode", isLight);
@@ -1430,28 +1525,15 @@ let activeKey = "accounting";
         sendBtn.disabled = isLoading;
         document.querySelectorAll(".group-item").forEach(btn => btn.disabled = isLoading);
         document.querySelectorAll(".question-chip").forEach(btn => btn.disabled = isLoading);
-        typing.style.display = isLoading ? "block" : "none";
-        if (!isLoading) typing.textContent = "در حال بررسی سؤال...";
-        sendBtn.textContent = isLoading ? "در حال ارسال..." : "ارسال";
-      }
-
-      function sleep(ms) {
-        return new Promise(resolve => setTimeout(resolve, ms));
-      }
-
-      async function runThinkingSteps() {
-        
-        const steps = [
-          "در حال بررسی سؤال...",
-          "جستجو در پایگاه دانش مدریک...",
-          "تطبیق با سؤال‌های مشابه...",
-          "آماده‌سازی پاسخ..."
-        ];
-
-        for (const step of steps) {
-          typing.textContent = step;
-          await sleep(650);
-        }
+        typing.style.display = isLoading ? "flex" : "none";
+        sendBtn.innerHTML = isLoading
+          ? '<span class="send-spinner" aria-hidden="true"></span>'
+          : "ارسال";
+        sendBtn.setAttribute(
+          "aria-label",
+          isLoading ? "در انتظار پاسخ دستیار" : "ارسال سؤال"
+        );
+        if (isLoading) scrollChatToBottom();
       }
       function escapeHtml(text){
   return String(text || "")
@@ -1546,8 +1628,8 @@ function linkifyText(text){
         }
 
         wrapper.appendChild(bubble);
-        chatMessages.appendChild(wrapper);
-        chatMessages.scrollTop = chatMessages.scrollHeight;
+        chatMessages.insertBefore(wrapper, typing);
+        scrollChatToBottom();
       }
 
       function addSuggestionBox(suggestions) {
@@ -1581,8 +1663,8 @@ function linkifyText(text){
 
         bubble.appendChild(box);
         wrapper.appendChild(bubble);
-        chatMessages.appendChild(wrapper);
-        chatMessages.scrollTop = chatMessages.scrollHeight;
+        chatMessages.insertBefore(wrapper, typing);
+        scrollChatToBottom();
       }
 
 
@@ -1594,7 +1676,8 @@ function linkifyText(text){
             method: "POST",
             headers: {
               "Content-Type": "application/json",
-              "Accept": "application/json"
+              "Accept": "application/json",
+              "X-CSRF-Token": document.querySelector('meta[name="csrf-token"]').content
             },
             credentials: "same-origin",
             body: JSON.stringify({
@@ -1831,13 +1914,12 @@ function renderTopicQuestions(groupKey, topicIndex) {
   setLoading(true);
 
         try {
-          await runThinkingSteps();
-
           const response = await fetch("/ask", {
             method: "POST",
             headers: {
               "Content-Type": "application/json",
-              "Accept": "application/json"
+              "Accept": "application/json",
+              "X-CSRF-Token": document.querySelector('meta[name="csrf-token"]').content
             },
             credentials: "same-origin",
             body: JSON.stringify({

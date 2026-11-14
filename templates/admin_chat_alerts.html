@@ -116,6 +116,9 @@
               <td class="question">{{ alert.source_question }}</td>
               <td>
                 <span class="badge">{{ alert.status_label }}</span>
+                {% if alert.alert_type == 'unanswered_question' and alert.status == 'new' %}
+                  <p><a href="{{ url_for('admin_faq', source_alert_id=alert.id) }}">ثبت پاسخ در FAQ</a></p>
+                {% endif %}
               </td>
             </tr>
           {% endfor %}
@@ -127,5 +130,6 @@
       </div>
     {% endif %}
   </div>
+  {% include "_session_idle.html" %}
 </body>
 </html>

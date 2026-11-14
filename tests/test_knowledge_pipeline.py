@@ -47,6 +47,7 @@ class FakeRetriever:
                 "source_type": "faq",
                 "version": "",
                 "score": 0.92,
+                "matched_query_scores": {subquestions[0]: 0.92},
             },
             {
                 "source_id": "doc:2",
@@ -56,11 +57,72 @@ class FakeRetriever:
                 "source_type": "guide",
                 "version": "2",
                 "score": 0.89,
+                "matched_query_scores": {subquestions[-1]: 0.89},
             },
         ]
 
 
 class AIEngineTests(unittest.TestCase):
+    def test_modian_spelling_is_equivalent_for_relevance(self):
+        self.assertEqual(
+            KnowledgeAnswerService._normalize_relevance_text("سامانه مؤدیان"),
+            KnowledgeAnswerService._normalize_relevance_text("سامانه مودیان"),
+        )
+
+    def test_short_how_followup_never_generates_new_steps(self):
+        engine = AIEngine()
+        with patch.object(
+            engine,
+            "_complete",
+            side_effect=AssertionError("AI must not expand an ambiguous follow-up"),
+        ):
+            result = engine.clarify_previous_answer(
+                "چطوری؟",
+                "اگر صورتحساب ارسال نشود چه باید کرد؟",
+                "ابتدا علت خطا را بررسی و اطلاعات را اصلاح کنید.",
+            )
+
+        self.assertIn("کدام بخش", result)
+        self.assertNotIn("مراحل زیر", result)
+
+    def test_offline_clarification_never_echoes_untrusted_previous_answer(self):
+        engine = AIEngine()
+        with patch.dict("os.environ", {"AI_MODE": "offline"}):
+            result = engine.clarify_previous_answer(
+                "مرحله ارسال",
+                "یک سؤال قبلی",
+                "سلام! پاسخ نامرتبط یا جعلی",
+            )
+
+        self.assertNotIn("پاسخ نامرتبط", result)
+
+    def test_decomposition_keeps_context_dependent_solution_fragment_attached(self):
+        engine = AIEngine()
+
+        result = engine.decompose_question(
+            "صورتحسابم به سامانه مودیان نرفته؛ راه‌حل چیست؟"
+        )
+
+        self.assertEqual(
+            result,
+            ["صورتحسابم به سامانه مودیان نرفته؛ راه‌حل چیست"],
+        )
+
+    def test_broad_medrik_question_never_invents_an_unrelated_module(self):
+        engine = AIEngine()
+        with patch.object(
+            engine,
+            "_complete",
+            return_value="آیا در حال حاضر از ماژول انبار در مدریک استفاده می‌کنید؟",
+        ):
+            result = engine.generate_support_clarifying_question(
+                "در رابطه با مدریک چیا میدونی",
+                candidate_titles=["کنترل موجودی انبار چگونه انجام می‌شود؟"],
+            )
+
+        self.assertIn("کدام بخش یا قابلیت مدریک", result)
+        self.assertNotIn("انبار", result)
+
     def test_support_clarification_rejects_question_about_program_name(self):
         engine = AIEngine()
         with patch.dict(
@@ -253,9 +315,9 @@ class AIEngineTests(unittest.TestCase):
                     "source_id": "faq:1",
                     "title": "ثبت سند",
                     "content": "مراحل ثبت سند",
-                    "score": 0.82,
+                    "score": 0.90,
                     "matched_query_scores": {
-                        "ثبت سند": 0.82,
+                        "ثبت سند": 0.90,
                         "کنترل موجودی": 0.62,
                     },
                 },
@@ -263,8 +325,8 @@ class AIEngineTests(unittest.TestCase):
                     "source_id": "faq:2",
                     "title": "کنترل موجودی",
                     "content": "مراحل کنترل موجودی",
-                    "score": 0.75,
-                    "matched_query_scores": {"کنترل موجودی": 0.75},
+                    "score": 0.85,
+                    "matched_query_scores": {"کنترل موجودی": 0.85},
                 },
             ],
         )
@@ -445,6 +507,25 @@ class RetrieverTests(unittest.TestCase):
             "ثبت سند حسابداری دستی چگونه است؟",
         )
 
+    def test_failed_send_alias_preserves_topic_and_normalizes_state(self):
+        variants = FAQVectorEngine._search_variants(
+            "صورتحسابم به سامانه مودیان نرفته؛ راه‌حل چیست؟"
+        )
+
+        self.assertIn(
+            "صورتحسابم به سامانه مودیان ارسال انجام نمی شود چه مواردی باید بررسی شود",
+            variants,
+        )
+        self.assertTrue(all("سامانه مودیان" in item for item in variants))
+
+    def test_failed_send_alias_does_not_replace_the_customer_entity(self):
+        variants = FAQVectorEngine._search_variants(
+            "اگر پیام واتساپ ارسال نشده چه کار کنم؟"
+        )
+
+        self.assertTrue(all("واتساپ" in item for item in variants))
+        self.assertTrue(all("سامانه مودیان" not in item for item in variants))
+
     def test_search_embedding_excludes_long_answer_text(self):
         searchable = FAQVectorEngine._source_search_text(
             {
@@ -459,11 +540,257 @@ class RetrieverTests(unittest.TestCase):
 
 
 class KnowledgeAnswerServiceTests(unittest.TestCase):
+    def test_strict_mode_uses_faq_judge_only_to_approve_stored_answer(self):
+        question = "صورتحسابم به سامانه مودیان نرفته؛ راه‌حل چیست؟"
+
+        class BorderlineRetriever:
+            def find_evidence(self, subquestions, allowed_module_ids=None):
+                return [
+                    {
+                        "source_id": "faq:55",
+                        "title": "ارسال به سامانه مودیان انجام نمی‌شود، چه مواردی باید بررسی شود؟",
+                        "content": "پاسخ تأییدشده پایگاه دانش",
+                        "category": "سامانه مودیان",
+                        "source_type": "faq",
+                        "version": "",
+                        "score": 0.57,
+                        "semantic_score": 0.58,
+                        "fuzzy_score": 0.53,
+                        "phrase_score": 0.53,
+                        "matched_query_scores": {question: 0.57},
+                    }
+                ]
+
+        class JudgeOnlyAI:
+            def decompose_question(self, value):
+                return [value]
+
+            def select_best_faq(self, value, candidates):
+                return {"selected_id": "faq:55", "confidence": 0.95}
+
+            def compose_grounded_answer(self, *args, **kwargs):
+                raise AssertionError("strict mode must not let AI write the answer")
+
+        service = KnowledgeAnswerService(
+            BorderlineRetriever(),
+            JudgeOnlyAI(),
+            minimum_confidence=0.78,
+            minimum_evidence_score=0.78,
+            strict_grounding=True,
+        )
+
+        result = service.answer(question)
+
+        self.assertIsNotNone(result)
+        self.assertEqual(result["answer"], "پاسخ تأییدشده پایگاه دانش")
+        self.assertEqual(result["confidence"], 0.57)
+        self.assertEqual(result["matched_questions"], [
+            "ارسال به سامانه مودیان انجام نمی‌شود، چه مواردی باید بررسی شود؟"
+        ])
+
+    def test_faq_judge_preserves_retrieval_scores(self):
+        question = "صورتحسابم به سامانه مودیان نرفته؛ راه‌حل چیست؟"
+        candidate = {
+            "source_id": "faq:55",
+            "title": "ارسال به سامانه مودیان انجام نمی‌شود، چه مواردی باید بررسی شود؟",
+            "content": "پاسخ تأییدشده",
+            "score": 0.57,
+            "semantic_score": 0.58,
+            "matched_query_scores": {question: 0.57},
+        }
+
+        class ConfidentJudge:
+            def select_best_faq(self, value, candidates):
+                return {"selected_id": "faq:55", "confidence": 0.99}
+
+        service = KnowledgeAnswerService(
+            retriever=None,
+            ai=ConfidentJudge(),
+            strict_grounding=True,
+        )
+        approved = service._recover_evidence_with_faq_judge(
+            [question], [candidate]
+        )
+
+        self.assertEqual(len(approved), 1)
+        self.assertEqual(approved[0]["score"], 0.57)
+        self.assertEqual(approved[0]["matched_query_scores"], {question: 0.57})
+        self.assertEqual(approved[0]["judge_confidence"], 0.99)
+
+    def test_faq_judge_cannot_approve_wrong_action_or_subject(self):
+        question = "چطور گزارش فروش را چاپ کنم؟"
+
+        class OneCandidateRetriever:
+            def __init__(self, title):
+                self.title = title
+
+            def find_evidence(self, subquestions, allowed_module_ids=None):
+                return [{
+                    "source_id": "faq:90",
+                    "title": self.title,
+                    "content": "پاسخ نامرتبط",
+                    "category": "فروش",
+                    "source_type": "faq",
+                    "score": 0.61,
+                    "semantic_score": 0.64,
+                    "fuzzy_score": 0.58,
+                    "phrase_score": 0.57,
+                    "matched_query_scores": {question: 0.61},
+                }]
+
+        class ConfidentJudge:
+            def decompose_question(self, value):
+                return [value]
+
+            def select_best_faq(self, value, candidates):
+                return {"selected_id": "faq:90", "confidence": 0.99}
+
+        for title in (
+            "چطور گزارش فروش را حذف کنم؟",
+            "چطور گزارش خرید را چاپ کنم؟",
+        ):
+            with self.subTest(title=title):
+                service = KnowledgeAnswerService(
+                    OneCandidateRetriever(title),
+                    ConfidentJudge(),
+                    minimum_confidence=0.78,
+                    minimum_evidence_score=0.78,
+                    strict_grounding=True,
+                )
+                self.assertIsNone(service.answer(question))
+
+    def test_faq_judge_distinguishes_registration_status_from_how_to(self):
+        question = "چطور بفهمم صورتحساب در سامانه مودیان ثبت شده؟"
+
+        class StatusRetriever:
+            def find_evidence(self, subquestions, allowed_module_ids=None):
+                return [{
+                    "source_id": "faq:91",
+                    "title": "صورتحساب را در سامانه مودیان چطور ثبت کنم؟",
+                    "content": "مراحل ثبت صورتحساب",
+                    "category": "سامانه مودیان",
+                    "source_type": "faq",
+                    "score": 0.61,
+                    "semantic_score": 0.64,
+                    "matched_query_scores": {question: 0.61},
+                }]
+
+        class ConfidentJudge:
+            def decompose_question(self, value):
+                return [value]
+
+            def select_best_faq(self, value, candidates):
+                return {"selected_id": "faq:91", "confidence": 0.99}
+
+        service = KnowledgeAnswerService(
+            StatusRetriever(),
+            ConfidentJudge(),
+            strict_grounding=True,
+        )
+        self.assertIsNone(service.answer(question))
+
+    def test_direct_match_abstains_when_two_faqs_have_near_equal_scores(self):
+        question = "چطور گزارش فروش را چاپ کنم؟"
+
+        class CloseMatchesRetriever:
+            def __init__(self, scores):
+                self.scores = scores
+
+            def find_evidence(self, subquestions, allowed_module_ids=None):
+                return [
+                    {
+                        "source_id": f"faq:{index}",
+                        "title": title,
+                        "content": f"پاسخ متفاوت {index}",
+                        "category": "فروش",
+                        "source_type": "faq",
+                        "score": score,
+                        "semantic_score": 0.92,
+                        "fuzzy_score": 0.86,
+                        "phrase_score": 0.92,
+                        "matched_query_scores": {question: score},
+                    }
+                    for index, (title, score) in enumerate(zip(
+                        (
+                            "گزارش فروش را از کجا چاپ کنم؟",
+                            "گزارش فروش را در کدام صفحه چاپ کنم؟",
+                        ),
+                        self.scores,
+                    ), start=1)
+                ]
+
+        class NoComposeAI:
+            def decompose_question(self, value):
+                return [value]
+
+            def compose_grounded_answer(self, *args, **kwargs):
+                raise AssertionError("strict mode must not compose with AI")
+
+        for scores in ((0.88, 0.86), (0.95, 0.93)):
+            with self.subTest(scores=scores):
+                service = KnowledgeAnswerService(
+                    CloseMatchesRetriever(scores),
+                    NoComposeAI(),
+                    strict_grounding=True,
+                )
+                self.assertIsNone(service.answer(question))
+
+    def test_strict_mode_composes_only_stored_answers_without_ai(self):
+        class NoGenerateAI(FakeComposerAI):
+            def compose_grounded_answer(self, question, subquestions, evidence):
+                raise AssertionError("strict mode must not generate answer text")
+
+        service = KnowledgeAnswerService(
+            FakeRetriever(),
+            NoGenerateAI(),
+            minimum_confidence=0.78,
+            minimum_evidence_score=0.78,
+            strict_grounding=True,
+        )
+        result = service.answer("ثبت سند و کنترل موجودی را توضیح بده")
+
+        self.assertIsNotNone(result)
+        self.assertEqual(len(result["sources"]), 2)
+        self.assertIn("مراحل ثبت سند", result["answer"])
+        self.assertIn("راهنمای کنترل موجودی", result["answer"])
+
+    def test_strict_mode_rejects_broadly_similar_but_unrelated_faq(self):
+        question = "چطور گزارش فروش را چاپ کنم؟"
+
+        class UnrelatedRetriever:
+            def find_evidence(self, subquestions, allowed_module_ids=None):
+                return [
+                    {
+                        "source_id": "faq:90",
+                        "title": "چطور سند فروش را حذف کنم؟",
+                        "content": "پاسخ نامرتبط حذف سند",
+                        "category": "فروش",
+                        "source_type": "faq",
+                        "version": "",
+                        "score": 0.79,
+                        "semantic_score": 0.82,
+                        "fuzzy_score": 0.38,
+                        "phrase_score": 0.41,
+                        "matched_query_scores": {question: 0.79},
+                    }
+                ]
+
+        service = KnowledgeAnswerService(
+            UnrelatedRetriever(),
+            FakeComposerAI(),
+            minimum_confidence=0.78,
+            minimum_evidence_score=0.78,
+            strict_grounding=True,
+        )
+
+        self.assertIsNone(service.answer(question))
+
     def test_combines_multiple_approved_sources(self):
         service = KnowledgeAnswerService(
             FakeRetriever(),
             FakeComposerAI(),
             minimum_confidence=0.7,
+            strict_grounding=False,
         )
         result = service.answer("ثبت سند و کنترل موجودی را توضیح بده")
         self.assertIsNotNone(result)
@@ -476,6 +803,7 @@ class KnowledgeAnswerServiceTests(unittest.TestCase):
             FakeRetriever(),
             FakeComposerAI(source_ids=["faq:1", "doc:999"]),
             minimum_confidence=0.7,
+            strict_grounding=False,
         )
         self.assertIsNone(service.answer("یک سؤال ترکیبی"))
 
@@ -484,6 +812,7 @@ class KnowledgeAnswerServiceTests(unittest.TestCase):
             FakeRetriever(),
             FakeComposerAI(confidence=0.4),
             minimum_confidence=0.7,
+            strict_grounding=False,
         )
         self.assertIsNone(service.answer("یک سؤال ترکیبی"))
 
@@ -493,6 +822,10 @@ class KnowledgeAnswerServiceTests(unittest.TestCase):
                 evidence = super().find_evidence(subquestions, allowed_module_ids)
                 for item in evidence:
                     item["score"] = 0.51
+                    item["matched_query_scores"] = {
+                        query: 0.51
+                        for query in item.get("matched_query_scores") or {}
+                    }
                 return evidence
 
         service = KnowledgeAnswerService(
@@ -518,12 +851,64 @@ class KnowledgeAnswerServiceTests(unittest.TestCase):
             FakeRetriever(),
             LeakyComposer(),
             minimum_confidence=0.7,
+            strict_grounding=False,
         )
         result = service.answer("ثبت سند و کنترل موجودی را توضیح بده")
         self.assertIsNotNone(result)
         self.assertEqual(result["answer"], "مراحل را انجام دهید.")
         self.assertNotIn("faq:", result["answer"])
         self.assertNotIn("SOURCE_ID", result["answer"])
+
+    def test_removes_unsolicited_question_from_end_of_answer(self):
+        class QuestionAppendingComposer(FakeComposerAI):
+            def compose_grounded_answer(self, question, subquestions, evidence):
+                result = super().compose_grounded_answer(
+                    question, subquestions, evidence
+                )
+                result["answer"] = (
+                    "بله، مدریک سامانه مودیان دارد. "
+                    "سامانه مودیان در سیستم مدریک چگونه عمل می‌کند؟"
+                )
+                return result
+
+        service = KnowledgeAnswerService(
+            FakeRetriever(),
+            QuestionAppendingComposer(),
+            minimum_confidence=0.7,
+            strict_grounding=False,
+        )
+        result = service.answer("آیا مدریک سامانه مودیان دارد؟")
+
+        self.assertIsNotNone(result)
+        self.assertEqual(result["answer"], "بله، مدریک سامانه مودیان دارد.")
+
+    def test_removes_trailing_question_from_direct_faq_answer(self):
+        class ExactRetriever:
+            def find_exact_match(self, question, allowed_module_ids=None):
+                return {
+                    "source_id": "faq:77",
+                    "title": question,
+                    "content": (
+                        "بله، مدریک سامانه مودیان دارد.\n\n"
+                        "این سامانه چگونه عمل می‌کند؟"
+                    ),
+                    "category": "حسابداری",
+                    "source_type": "faq",
+                    "version": "",
+                    "score": 1.0,
+                    "phrase_score": 1.0,
+                    "matched_query_scores": {question: 1.0},
+                }
+
+        service = KnowledgeAnswerService(
+            ExactRetriever(),
+            FakeComposerAI(),
+            minimum_confidence=0.7,
+        )
+        result = service.answer("آیا مدریک سامانه مودیان دارد؟")
+
+        self.assertIsNotNone(result)
+        self.assertEqual(result["answer"], "بله، مدریک سامانه مودیان دارد.")
 
     def test_exact_faq_returns_database_answer_without_model_composition(self):
         class ExactRetriever:

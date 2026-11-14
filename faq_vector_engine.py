@@ -1,6 +1,7 @@
 import os
 import re
 import time
+import unicodedata
 from typing import Any, Dict, List, Optional
 
 from rapidfuzz import fuzz
@@ -176,20 +177,77 @@ class FAQVectorEngine:
 
     @staticmethod
     def normalize_question(value: str) -> str:
-        return " ".join(str(value or "").strip().split())
+        normalized = unicodedata.normalize("NFKC", str(value or ""))
+        normalized = normalized.translate(
+            str.maketrans(
+                {
+                    "ي": "ی",
+                    "ى": "ی",
+                    "ك": "ک",
+                    "ة": "ه",
+                    "ۀ": "ه",
+                }
+            )
+        )
+        normalized = normalized.replace("مؤدیان", "مودیان")
+        normalized = re.sub(r"[\u200c\u200e\u200f]", " ", normalized)
+        normalized = re.sub(
+            r"[^\w\sآ-یa-zA-Z0-9]",
+            " ",
+            normalized,
+            flags=re.UNICODE,
+        )
+        return " ".join(normalized.strip().split())
 
     @classmethod
     def _search_variants(cls, value: str) -> List[str]:
-        """Add narrow, deterministic aliases for common customer wording."""
+        """Add deterministic intent aliases without changing the topic/entity."""
         original = cls.normalize_question(value)
         if not original:
             return []
 
         variants = [original]
         compact = original.replace("\u200c", " ")
-        if "سند" in compact and re.search(
-            r"(?:بزن(?:م|ی|یم|ید|ن|ند)?|زدن|می\s*زن(?:م|ی|یم|ید|ن|ند)?)",
-            compact,
+
+        # Customers describe the same failed-send state in many colloquial
+        # forms. Canonicalize only the action/state words and preserve every
+        # product/entity word so a WhatsApp problem cannot become a Modian FAQ.
+        failed_send_variant = compact
+        failed_send_variant = re.sub(
+            r"(?:ارسال\s+نشده(?:\s+است)?|فرستاده\s+نشده(?:\s+است)?|"
+            r"ارسال\s+نمی\s*شود|نمی\s*رود|نرفته(?:\s+است)?)",
+            "ارسال انجام نمی شود",
+            failed_send_variant,
+        )
+        failed_send_variant = re.sub(
+            r"(?:راه\s*حل(?:ش)?\s+چیست|چه\s+کار\s+کنم|چیکار\s+کنم|چه\s+باید\s+کرد)",
+            "چه مواردی باید بررسی شود",
+            failed_send_variant,
+        )
+        failed_send_variant = " ".join(failed_send_variant.split())
+        if failed_send_variant != compact:
+            variants.append(failed_send_variant)
+
+        # This alias is only for an unqualified/manual accounting document.
+        # Any other entity word (for example انبار or فروش) must keep the
+        # customer's original intent instead of inheriting the manual FAQ.
+        manual_sanad_words = {
+            "از", "باید", "بزن", "بزنم", "بزنن", "بزنند", "بزنیم",
+            "بزنید", "ثبت", "چجوری", "چطور", "چگونه", "چیکار", "چی",
+            "حسابداری", "دستی", "را", "رو", "زدن", "زنم", "زنی",
+            "زنن", "زنند", "زنیم", "زنید", "سند", "کار",
+            "کجا", "کنم", "مدریک", "می", "میخوام", "میخواهم",
+            "میخوایم", "میخواهیم", "میزنم", "میزنیم", "میزنید",
+            "نرم", "افزار", "چه", "یک", "یه",
+        }
+        words = compact.split()
+        if (
+            "سند" in words
+            and set(words).issubset(manual_sanad_words)
+            and re.search(
+                r"(?:بزن(?:م|ی|یم|ید|ن|ند)?|زدن|می\s*زن(?:م|ی|یم|ید|ن|ند)?)",
+                compact,
+            )
         ):
             variants.append("ثبت سند حسابداری دستی چگونه است؟")
 
@@ -253,19 +311,21 @@ class FAQVectorEngine:
         results: List[Dict[str, Any]] = []
         for source in sources:
             candidate_phrases = [
-                str(source.get("title") or "").strip(),
+                self.normalize_question(source.get("title") or ""),
                 *[
-                    line.strip()
+                    self.normalize_question(line)
                     for line in str(source.get("keywords") or "").splitlines()
                     if line.strip()
                 ],
             ]
-            searchable_title = " ".join(
-                [
-                    str(source.get("title") or ""),
-                    str(source.get("keywords") or ""),
-                    str(source.get("category") or ""),
-                ]
+            searchable_title = self.normalize_question(
+                " ".join(
+                    [
+                        str(source.get("title") or ""),
+                        str(source.get("keywords") or ""),
+                        str(source.get("category") or ""),
+                    ]
+                )
             )
             best_variant = original_question
             phrase_score = 0.0
@@ -302,9 +362,20 @@ class FAQVectorEngine:
                     )
 
                 if len(search_question) >= 10 and len(search_question.split()) >= 3:
+                    # Raw character similarity overvalues generic frames such
+                    # as "اگر ... ارسال نشود چه باید کرد؟". Require semantic
+                    # support before phrase similarity can raise a candidate.
+                    phrase_supported_score = (
+                        1.0
+                        if variant_phrase_score >= 0.98
+                        else (
+                            variant_phrase_score * 0.65
+                            + variant_semantic_score * 0.35
+                        )
+                    )
                     variant_final_score = max(
                         variant_final_score,
-                        variant_phrase_score,
+                        phrase_supported_score,
                     )
 
                 if variant_final_score > final_score:

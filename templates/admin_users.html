@@ -371,7 +371,7 @@
       <div class="top-actions">
         <a class="btn-link" href="/admin/feedback-report">پنل پشتیبانی</a>
         <a class="btn-link" href="/admin/faq">پایگاه دانش</a>
-        <a class="btn-link" href="{{ url_for('admin_commerce') }}">اعتبار و فروش</a>
+        {# <a class="btn-link" href="{{ url_for('admin_commerce') }}">اعتبار و فروش</a> #}
         <a class="btn-link" href="/home">بازگشت به چت‌بات</a>
       </div>
     </header>
@@ -395,6 +395,7 @@
       </div>
 
       <form method="post" action="/admin/users">
+  <input type="hidden" name="_csrf_token" value="{{ csrf_token() }}">
         <div class="form-grid">
           <div class="field">
             <label>نام کاربری</label>
@@ -474,6 +475,7 @@
                   <h3>ویرایش اطلاعات کاربر</h3>
 
                   <form class="edit-form" method="post" action="/admin/users/{{ user.id }}/update">
+  <input type="hidden" name="_csrf_token" value="{{ csrf_token() }}">
                     <div class="form-grid">
                       <div class="field">
                         <label>نام و نام خانوادگی</label>
@@ -503,6 +505,7 @@
                   </form>
 
                   <form method="post" action="/admin/users/{{ user.id }}/toggle">
+  <input type="hidden" name="_csrf_token" value="{{ csrf_token() }}">
                     <div class="row-actions">
                       {% if user.is_active %}
                         <button class="btn-danger" type="submit">غیرفعال‌سازی کاربر</button>
@@ -517,6 +520,7 @@
                   <h3>تغییر رمز عبور</h3>
 
                   <form method="post" action="/admin/users/{{ user.id }}/reset-password">
+  <input type="hidden" name="_csrf_token" value="{{ csrf_token() }}">
                     <div class="form-grid">
                       <div class="field">
                         <label>رمز عبور جدید</label>
@@ -546,6 +550,7 @@
                 <div class="box">
                   <h3>دسترسی ماژول‌ها</h3>
                   <form method="post" action="/admin/users/{{ user.id }}/modules">
+  <input type="hidden" name="_csrf_token" value="{{ csrf_token() }}">
                     <div class="permission-grid">
                       {% for module in modules %}
                         {% set access = user.module_access.get(module.id, {}) %}
@@ -568,11 +573,13 @@
                   </form>
                 </div>
 
+                {# Credit management UI is paused until the paid offering is ready.
                 <div class="box">
                   <h3>کیف اعتبار هوش مصنوعی</h3>
                   <div class="credit-balance">{{ "{:,}".format(user.credit_balance) }} اعتبار</div>
                   <div class="hint">رزروشده: {{ "{:,}".format(user.reserved_credit) }}</div>
                   <form method="post" action="/admin/users/{{ user.id }}/credits">
+  <input type="hidden" name="_csrf_token" value="{{ csrf_token() }}">
                     <div class="form-grid">
                       <div class="field">
                         <label>افزایش اعتبار</label>
@@ -594,6 +601,7 @@
                     </div>
                   </form>
                 </div>
+                #}
               </div>
             </details>
           {% endfor %}

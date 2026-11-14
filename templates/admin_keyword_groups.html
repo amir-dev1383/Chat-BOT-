@@ -350,6 +350,7 @@
       </div>
 
       <form method="post" action="/admin/keyword-groups">
+  <input type="hidden" name="_csrf_token" value="{{ csrf_token() }}">
         <div class="form-grid">
           <div class="field">
             <label>عنوان مفهوم</label>
@@ -406,6 +407,7 @@
               </div>
 
               <form class="edit-form" method="post" action="/admin/keyword-groups/{{ item.id }}/edit">
+  <input type="hidden" name="_csrf_token" value="{{ csrf_token() }}">
                 <div class="form-grid">
                   <div class="field">
                     <label>عنوان مفهوم</label>
@@ -429,6 +431,7 @@
               </form>
 
               <form method="post" action="/admin/keyword-groups/{{ item.id }}/toggle">
+  <input type="hidden" name="_csrf_token" value="{{ csrf_token() }}">
                 <div class="row-actions">
                   {% if item.is_active %}
                     <button class="btn-danger" type="submit">غیرفعال‌سازی</button>

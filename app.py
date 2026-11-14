@@ -1,6 +1,11 @@
 import os
 import re
 import json
+import logging
+import hashlib
+import secrets
+import uuid
+from hmac import compare_digest, new as hmac_new
 from datetime import datetime, timedelta, timezone
 from ai_engine import ai_engine 
 from functools import wraps
@@ -13,10 +18,18 @@ from flask import Flask, flash, g, jsonify, redirect, render_template, request, 
 from rapidfuzz import fuzz
 from sqlalchemy import create_engine, text
 from werkzeug.security import check_password_hash, generate_password_hash
+from werkzeug.middleware.proxy_fix import ProxyFix
 from faq_vector_engine import FAQVectorEngine
 from knowledge_service import KnowledgeAnswerService
 from commercial_service import available_credit, credit_exhausted_message
 from payment_provider import payment_provider
+from online_ai_quota import OnlineAIQuota
+from support_agent import (
+    MAX_QUESTION_BYTES,
+    RESERVATION_MICRO_USD,
+    requires_product_evidence,
+    run_support_agent,
+)
 
 from accounting_qa_data import accounting_qa_data, greetings, quick_replies
 
@@ -26,13 +39,27 @@ BASE_DIR = Path(__file__).resolve().parent
 load_dotenv()
 
 app = Flask(__name__, template_folder="templates")
-app.secret_key = os.getenv("APP_SECRET_KEY", "change-this-in-production")
+app.logger.setLevel(logging.INFO)
+secret_key = os.getenv("APP_SECRET_KEY", "").strip()
+if len(secret_key) < 32 or secret_key in {
+    "change-this-in-production",
+    "replace-with-a-long-random-value",
+}:
+    raise RuntimeError("APP_SECRET_KEY must be a unique secret of at least 32 characters.")
+app.secret_key = secret_key
+if os.getenv("TRUST_IIS_PROXY", "0") == "1":
+    # Enable only when Waitress listens on loopback behind the trusted IIS proxy.
+    app.wsgi_app = ProxyFix(app.wsgi_app, x_for=1, x_proto=1, x_host=1)
 
 app.config.update(
     SESSION_COOKIE_HTTPONLY=True,
     SESSION_COOKIE_SAMESITE="Lax",
-    SESSION_COOKIE_SECURE=False,
+    SESSION_COOKIE_SECURE=(
+        os.getenv("SESSION_COOKIE_SECURE", "0").strip().lower()
+        in {"1", "true", "yes", "on"}
+    ),
     PERMANENT_SESSION_LIFETIME=timedelta(hours=12),
+    SESSION_IDLE_TIMEOUT_SECONDS=45 * 60,
 )
 
 DB_SERVER = os.getenv("DB_SERVER", "")
@@ -43,13 +70,20 @@ DB_USER = os.getenv("DB_USER", "")
 DB_PASSWORD = os.getenv("DB_PASSWORD", "")
 
 DEFAULT_ADMIN_USERNAME = os.getenv("DEFAULT_ADMIN_USERNAME", "admin")
-DEFAULT_ADMIN_PASSWORD = os.getenv("DEFAULT_ADMIN_PASSWORD", "ChangeMe123!")
+DEFAULT_ADMIN_PASSWORD = os.getenv("DEFAULT_ADMIN_PASSWORD", "").strip()
 DEFAULT_ADMIN_EMAIL = os.getenv("DEFAULT_ADMIN_EMAIL", "admin@example.com")
 DEFAULT_ADMIN_NAME = os.getenv("DEFAULT_ADMIN_NAME", "مدیر سیستم")
 
 MAX_FAILED_LOGIN_ATTEMPTS = int(os.getenv("MAX_FAILED_LOGIN_ATTEMPTS", "5"))
 LOGIN_LOCK_MINUTES = int(os.getenv("LOGIN_LOCK_MINUTES", "15"))
 FIXED_USD_TO_TOMAN = 270_000
+# Paid token packages stay dormant until their balance can be reserved and
+# deducted atomically. The free monthly online quota uses a separate ledger.
+PAID_AI_METERING_IMPLEMENTED = False
+FREE_ONLINE_MONTHLY_BUDGET_MICRO_USD = 10_000_000  # $10 UTC calendar month
+FREE_ONLINE_USER_CALLS_PER_MONTH = int(
+    os.getenv("FREE_ONLINE_USER_CALLS_PER_MONTH", "100")
+)
 
 UNANSWERED_SIMILARITY_THRESHOLD = 88
 SMART_ANSWER_MIN_SCORE = 68
@@ -445,6 +479,7 @@ knowledge_answer_service = KnowledgeAnswerService(
     retriever=faq_vector_engine,
     ai=ai_engine,
 )
+free_online_quota = OnlineAIQuota(engine)
 
 
 def utc_now() -> datetime:
@@ -1010,6 +1045,14 @@ def init_db() -> None:
         ).mappings().fetchone()
 
         if not existing_user:
+            if len(DEFAULT_ADMIN_PASSWORD) < 12 or DEFAULT_ADMIN_PASSWORD in {
+                "ChangeMe123!",
+                "replace-with-a-strong-password",
+            }:
+                raise RuntimeError(
+                    "Set DEFAULT_ADMIN_PASSWORD to a unique password of at least 12 characters "
+                    "before creating the first administrator."
+                )
             conn.execute(
                 text(
                     """
@@ -1114,6 +1157,8 @@ def init_db() -> None:
                     },
                 )
 
+    free_online_quota.ensure_schema()
+
 
 def extract_request_data() -> Dict[str, Any]:
     if request.is_json:
@@ -1177,6 +1222,96 @@ def json_response(
         ),
         status_code,
     )
+
+
+@app.before_request
+def expire_idle_session():
+    """Enforce the idle limit on the server, even when browser scripts stop."""
+    if not session.get("logged_in") or request.endpoint == "static":
+        return None
+
+    now = datetime.now(timezone.utc).timestamp()
+    last_activity = session.get("last_activity_at")
+    try:
+        idle_seconds = now - float(last_activity)
+    except (TypeError, ValueError):
+        idle_seconds = 0  # Existing sessions begin their idle clock now.
+
+    if idle_seconds >= app.config["SESSION_IDLE_TIMEOUT_SECONDS"]:
+        session.clear()
+        if request.is_json or "application/json" in request.headers.get("Accept", ""):
+            return json_response(
+                ["نشست شما به‌دلیل ۴۵ دقیقه بی‌فعالیتی پایان یافت. دوباره وارد شوید."],
+                status_code=401,
+            )
+        return redirect(url_for("login", expired=1))
+
+    session["last_activity_at"] = now
+    return None
+
+
+def user_auth_fingerprint(user) -> str:
+    return hmac_new(
+        app.secret_key.encode("utf-8"),
+        str(user["password_hash"]).encode("utf-8"),
+        hashlib.sha256,
+    ).hexdigest()
+
+
+def csrf_token() -> str:
+    token = session.get("csrf_token")
+    if not token:
+        token = secrets.token_urlsafe(32)
+        session["csrf_token"] = token
+    return token
+
+
+@app.context_processor
+def inject_csrf_token() -> Dict[str, Any]:
+    return {"csrf_token": csrf_token}
+
+
+@app.before_request
+def verify_session_and_csrf():
+    """Recheck account access and reject forged state-changing requests."""
+    if request.endpoint in {"static", "login", "root"}:
+        return None
+
+    if session.get("logged_in"):
+        try:
+            user_id = int(session.get("user_id"))
+        except (TypeError, ValueError):
+            user_id = 0
+        user = get_user_by_id(user_id) if user_id else None
+        if (
+            not user
+            or not bool(user["is_active"])
+            or session.get("role") != str(user["role"])
+            or session.get("auth_fingerprint") != user_auth_fingerprint(user)
+        ):
+            session.clear()
+            if request.is_json or "application/json" in request.headers.get("Accept", ""):
+                return json_response(
+                    ["دسترسی حساب شما تغییر کرده است. لطفاً دوباره وارد شوید."],
+                    status_code=401,
+                )
+            flash("دسترسی حساب شما تغییر کرده است. لطفاً دوباره وارد شوید.", "warning")
+            return redirect(url_for("login"))
+        g.authenticated_user = user
+
+        if request.method in {"POST", "PUT", "PATCH", "DELETE"}:
+            supplied_token = request.headers.get("X-CSRF-Token") or request.form.get("_csrf_token")
+            expected_token = session.get("csrf_token")
+            if not (
+                supplied_token
+                and expected_token
+                and compare_digest(str(supplied_token), str(expected_token))
+            ):
+                message = "درخواست معتبر نیست. صفحه را تازه‌سازی و دوباره تلاش کنید."
+                if request.is_json or "application/json" in request.headers.get("Accept", ""):
+                    return json_response([message], status_code=403)
+                return message, 403
+    return None
 
 
 def login_required_page(view_func):
@@ -1378,6 +1513,8 @@ def get_user_by_id(user_id: int):
 
 
 def current_user():
+    if "authenticated_user" in g:
+        return g.authenticated_user
     user_id = session.get("user_id")
 
     if not user_id:
@@ -1490,6 +1627,7 @@ def create_chat_alert(
     title: str,
     message: str,
     source_question: str = "",
+    commit: bool = True,
 ) -> None:
     try:
         db_execute(
@@ -1532,7 +1670,8 @@ def create_chat_alert(
             },
         )
 
-        db_commit()
+        if commit:
+            db_commit()
     except Exception as error:
         app.logger.exception("Failed to persist chat alert")
         get_db().rollback()
@@ -1833,7 +1972,10 @@ def detect_message_intent(raw_message: str, normalized_message: str = "") -> str
     if video_score >= 2:
         return "video"
 
-    if support_score >= 2:
+    if support_score >= 2 and not (
+        re.search(r"پشتیبانی\s+می\s*کن", normalized_text)
+        and not any(term in normalized_text for term in ("تیکت", "کارشناس", "زنگ", "تماس"))
+    ):
         return "support"
 
     return "faq"
@@ -1889,7 +2031,10 @@ def detect_message_intent(raw_message: str, normalized_message: str = "") -> str
     if video_score >= 2:
         return "video"
 
-    if support_score >= 2:
+    if support_score >= 2 and not (
+        re.search(r"پشتیبانی\s+می\s*کن", normalized_text)
+        and not any(term in normalized_text for term in ("تیکت", "کارشناس", "زنگ", "تماس"))
+    ):
         return "support"
 
     # هر چیزی که خطا، ویدیو یا پشتیبانی نبود،
@@ -2202,8 +2347,7 @@ def group_unanswered_questions(rows: List[Any]) -> List[Dict[str, Any]]:
 
 @app.route("/", methods=["GET"])
 def root():
-    session.clear()
-    return redirect(url_for("login"))
+    return redirect(url_for("home" if session.get("logged_in") else "login"))
 
 
 @app.route("/login", methods=["GET", "POST"])
@@ -2289,19 +2433,28 @@ def login():
         session["user_id"] = int(user["id"])
         session["username"] = str(user["username"])
         session["role"] = str(user["role"])
+        session["auth_fingerprint"] = user_auth_fingerprint(user)
+        session["csrf_token"] = secrets.token_urlsafe(32)
+        session["last_activity_at"] = datetime.now(timezone.utc).timestamp()
         session.permanent = True
 
         handle_successful_login(user)
 
         if wants_json:
-            return jsonify({"success": True, "redirect": url_for("home")}), 200
+            return jsonify({
+                "success": True,
+                "redirect": url_for("home"),
+                "csrf_token": session["csrf_token"],
+            }), 200
 
         return redirect(url_for("home"))
 
+    if request.args.get("expired") == "1":
+        flash("به‌دلیل ۴۵ دقیقه بی‌فعالیتی از حساب خارج شدید. لطفاً دوباره وارد شوید.", "warning")
     return render_template("login.html", username="")
 
 
-@app.route("/logout", methods=["GET", "POST"])
+@app.route("/logout", methods=["POST"])
 def logout():
     user = current_user()
 
@@ -2335,6 +2488,15 @@ def change_password():
 def home():
     credit_account = get_user_credit_account(int(session.get("user_id") or 0))
     return render_template("index.html", credit_account=credit_account)
+
+
+@app.route("/session/activity", methods=["POST"])
+@login_required_api
+def session_activity():
+    """Refresh the server idle clock only after a browser user event."""
+    return jsonify({"active": True})
+
+
 SUPPORT_TICKET_URL = "https://s2.raveshcrm.ir/login.aspx?domain=medrik"
 
 
@@ -2350,8 +2512,22 @@ def build_human_support_answer(raw_question: str) -> str:
     )
 
 
+def is_likely_unreadable_message(raw_question: str) -> bool:
+    """Detect a single Latin keyboard fragment that is unlikely to be a question."""
+    compact = str(raw_question or "").strip()
+    if not re.fullmatch(r"[A-Za-z]{5,}", compact):
+        return False
+    vowel_count = sum(character.lower() in "aeiou" for character in compact)
+    return vowel_count <= max(1, len(compact) // 6)
+
+
 def is_clarification_request(raw_question: str) -> bool:
     normalized_question = normalize_text(raw_question)
+    if normalized_question in {
+        "چطوری", "چجوری", "چطور", "چگونه", "یعنی چی", "منظورت چیه",
+    }:
+        return True
+
     clarification_phrases = (
         "نفهمیدم",
         "متوجه نشدم",
@@ -2360,8 +2536,6 @@ def is_clarification_request(raw_question: str) -> bool:
         "دوباره توضیح بده",
         "بیشتر توضیح بده",
         "میشه بیشتر توضیح بدی",
-        "منظورت چیه",
-        "یعنی چی",
         "این قسمت رو نفهمیدم",
         "این بخش رو نفهمیدم",
     )
@@ -2429,8 +2603,8 @@ def queue_knowledge_candidate(
 ) -> None:
     existing = db_fetchone(
         """
-        SELECT TOP 1 id
-        FROM dbo.knowledge_candidates
+        SELECT TOP 1 id, question
+        FROM dbo.knowledge_candidates WITH (UPDLOCK, HOLDLOCK)
         WHERE status = N'pending'
           AND normalized_question = :normalized_question
         ORDER BY id DESC
@@ -2438,6 +2612,8 @@ def queue_knowledge_candidate(
         {"normalized_question": normalized_question},
     )
     if existing:
+        ensure_unanswered_alert(existing["question"])
+        db_commit()
         return
 
     db_execute(
@@ -2467,7 +2643,23 @@ def queue_knowledge_candidate(
             "created_at": to_iso(utc_now()),
         },
     )
+    ensure_unanswered_alert(raw_question)
     db_commit()
+
+
+def ensure_unanswered_alert(question: str) -> None:
+    """Keep one open alert in the same transaction as the knowledge candidate."""
+    existing = db_fetchone(
+        """SELECT TOP 1 id FROM dbo.chat_alerts WITH (UPDLOCK, HOLDLOCK)
+        WHERE alert_type = N'unanswered_question' AND status = N'new'
+          AND source_question = :question""", {"question": question},
+    )
+    if not existing:
+        create_chat_alert(
+            "unanswered_question", "سؤال بی‌پاسخ نیازمند بررسی",
+            "برای این سؤال پاسخ قابل‌اعتمادی ارائه نشد. پاسخ صحیح را بررسی و در FAQ ثبت کنید.",
+            source_question=question, commit=False,
+        )
 
 
 def ticket_fallback_response(raw_question: str, normalized_question: str):
@@ -2499,29 +2691,11 @@ def support_clarification_response(
     clarification_round: int,
     allowed_module_ids,
 ):
-    candidate_titles = []
-    try:
-        matches = faq_vector_engine.find_matches(
-            question_context,
-            limit=3,
-            allowed_module_ids=sorted(allowed_module_ids),
-        )
-        top_score = float(matches[0].get("score") or 0.0) if matches else 0.0
-        if top_score >= float(os.getenv("KNOWLEDGE_RETRIEVAL_MIN_SCORE", "0.43")):
-            candidate_titles = [
-                str(item.get("title") or "").strip()
-                for item in matches
-                if str(item.get("title") or "").strip()
-                and float(item.get("score") or 0.0) >= top_score - 0.10
-            ]
-    except Exception:
-        app.logger.exception("Failed to prepare clarification candidates")
-
     next_round = min(2, int(clarification_round or 0) + 1)
     try:
         reply = ai_engine.generate_support_clarifying_question(
             question_context,
-            candidate_titles=candidate_titles,
+            candidate_titles=[],
             clarification_round=next_round,
         )
     except Exception:
@@ -2529,18 +2703,413 @@ def support_clarification_response(
         reply = ""
     if not reply:
         reply = (
-            "لطفاً نام ماژول، کاری که می‌خواهید انجام دهید و متن دقیق خطا "
-            "یا نتیجه‌ای را که می‌بینید بنویسید."
+            "دقیقاً بعد از انجام کدام مرحله مشکل رخ می‌دهد؟ "
+            "اگر پیام خطایی می‌بینید، متن کامل آن را هم بنویسید."
         )
 
     return json_response(
         answers=[reply],
-        matched_questions=candidate_titles,
+        matched_questions=[],
         categories=["نیازمند توضیح بیشتر"],
         preserve_context=True,
         support_clarification_round=next_round,
         support_clarification_context=question_context,
     )
+
+
+def should_request_support_clarification(
+    question: str,
+    message_type: Optional[str],
+    message_intent: str,
+) -> bool:
+    """Only ask follow-up questions when more technical detail can help."""
+    if message_type != "product_question":
+        return False
+
+    if message_intent == "error":
+        return True
+
+    normalized = normalize_text(question)
+    broad_product_phrases = (
+        "درباره مدریک",
+        "در رابطه با مدریک",
+        "مدریک چیا",
+        "مدریک چی می دانی",
+        "معرفی مدریک",
+    )
+    troubleshooting_markers = (
+        "مشکل",
+        "نمی توانم",
+        "نمی شود",
+        "نمی آید",
+        "کار نمی کند",
+        "هنگ",
+        "کند شده",
+        "قطع می شود",
+        "صفحه سفید",
+        "متوقف می شود",
+    )
+    return any(
+        phrase in normalized
+        for phrase in broad_product_phrases + troubleshooting_markers
+    )
+
+
+def broad_workflow_topic(question: str) -> str:
+    """Find a named topic when the user asks what to do without naming a task."""
+    normalized = normalize_text(question)
+    asks_for_unspecified_work = bool(re.search(
+        r"(?:چیکار|چکار|چه کار|چی کار|از کجا شروع)", normalized
+    ))
+    if not asks_for_unspecified_work or KnowledgeAnswerService._action_intents(question):
+        return ""
+    # An error code or observable failure is a concrete support request even
+    # when the customer ends it with a colloquial "چیکار کنم".
+    if re.search(r"\d", normalized) or re.search(
+        r"(?:خطا|ارور|کد خطا|پیام خطا|پیغام|مشکل|ناموفق|رد شد|نشد|نشده|نمی شود|نمیاد|نمی آید)",
+        normalized,
+    ):
+        return ""
+    for marker, topic in (
+        ("مودیان", "سامانه مؤدیان"),
+        ("صورتحساب", "صورتحساب"),
+        ("حسابداری", "حسابداری"),
+        ("انبار", "انبار"),
+        ("مدریک", "مدریک"),
+    ):
+        if marker in normalized:
+            return topic
+    return ""
+
+
+def broad_topic_faq_suggestions(topic: str, allowed_module_ids) -> List[str]:
+    """Offer exact, permitted FAQ questions for an underspecified topic."""
+    if topic != "سامانه مؤدیان":
+        return []
+    try:
+        rows = faq_vector_engine.load_faqs()
+    except Exception:
+        app.logger.exception("Could not load FAQ suggestions")
+        return []
+
+    allowed_ids = {int(module_id) for module_id in allowed_module_ids}
+    candidates = [
+        str(row.get("question") or "").strip()
+        for row in rows
+        if row.get("module_id") is not None
+        and int(row["module_id"]) in allowed_ids
+        and str(row.get("answer") or "").strip()
+        and "مودیان" in normalize_text(row.get("question"))
+    ]
+    intent_groups = (
+        ("چیست", "چه کاری"),
+        ("راه اندازی", "مدریک"),
+        ("ارسال", "نمی شود"),
+    )
+    suggestions = []
+    for terms in intent_groups:
+        ranked = sorted(
+            candidates,
+            key=lambda title: (
+                sum(term in normalize_text(title) for term in terms),
+                -len(title),
+            ),
+            reverse=True,
+        )
+        if ranked and sum(term in normalize_text(ranked[0]) for term in terms) == len(terms):
+            if ranked[0] not in suggestions:
+                suggestions.append(ranked[0])
+    return suggestions
+
+
+def faq_candidates_for_topic_detail(
+    topic: str, detail: str, allowed_module_ids
+) -> List[Dict[str, Any]]:
+    """Match a short follow-up only when all meaningful words occur in FAQ titles."""
+    ignored = {
+        "از", "به", "در", "با", "برای", "را", "من", "ما", "می", "خوام",
+        "میخوام", "میخواهم", "باید", "کنم", "کنیم", "چطور", "چگونه",
+        "چی", "چه", "کار", "مورد", "رابطه", "بخش", "قسمت",
+    }
+    detail_terms = set(normalize_text(detail).split()) - ignored
+    if len(detail_terms) < 2:
+        return []
+    topic_terms = set(normalize_text(topic).split())
+    allowed_ids = {int(module_id) for module_id in allowed_module_ids}
+    try:
+        rows = faq_vector_engine.load_faqs()
+    except Exception:
+        app.logger.exception("Could not load FAQ detail candidates")
+        return []
+    candidates = []
+    for row in rows:
+        module_id = row.get("module_id")
+        if (
+            module_id is None
+            or int(module_id) not in allowed_ids
+            or not str(row.get("answer") or "").strip()
+        ):
+            continue
+        title = str(row.get("question") or "").strip()
+        title_terms = set(normalize_text(title).split())
+        if topic_terms.issubset(title_terms) and detail_terms.issubset(title_terms):
+            candidates.append(row)
+    return sorted(
+        candidates,
+        key=lambda row: len(normalize_text(row.get("question")).split()),
+    )
+
+
+def is_new_question_during_support_clarification(message: str, context: str) -> bool:
+    """Keep an unrelated new question out of an earlier troubleshooting thread."""
+    normalized = normalize_text(message)
+    if not normalized:
+        return False
+    if any(
+        phrase in normalized
+        for phrase in (
+            "سوال دیگری",
+            "سوال دیگه",
+            "یه سوال دیگه",
+            "موضوع دیگری",
+            "موضوع دیگه",
+        )
+    ):
+        return True
+    if normalized in {"چطور", "چطوری", "چجوری", "چرا", "یعنی چی"}:
+        return False
+    if normalized.startswith((
+        "این ", "اون ", "همون ", "همین ", "همان ", "قبلی ", "یعنی ",
+    )):
+        return False
+
+    has_question = "؟" in message or "?" in message or any(
+        word in normalized.split()
+        for word in (
+            "چطور", "چگونه", "چیست", "کجا", "آیا", "چرا", "چه",
+            "چیکار", "چکار", "چیه",
+        )
+    ) or any(
+        phrase in normalized
+        for phrase in (
+            "چی کار", "چه کار", "یعنی چی", "توضیح بده", "راهنمایی کن",
+        )
+    )
+    if not has_question:
+        return False
+    stopwords = {
+        "از", "به", "در", "را", "و", "یا", "که", "من", "ما", "شما", "یک", "یه",
+        "برای", "چه", "چطور", "چگونه", "چیست", "کجا", "آیا", "چرا", "اگر",
+        "باید", "میشه", "می", "کنم", "کنید", "مدریک", "برنامه", "سیستم",
+    }
+    message_terms = set(normalized.split()) - stopwords
+    context_terms = set(normalize_text(context).split()) - stopwords
+    return bool(
+        len(message_terms) >= 2
+        and len(message_terms & context_terms) / len(message_terms) < 0.25
+    )
+
+
+def strict_knowledge_mode_enabled() -> bool:
+    return os.getenv("STRICT_KNOWLEDGE_MODE", "1").strip().lower() in {
+        "1",
+        "true",
+        "yes",
+        "on",
+    }
+
+
+def has_accounting_access(access_context: Dict[str, Any]) -> bool:
+    return any(
+        str(module.get("code") or "") == "accounting"
+        and int(module["id"]) in access_context["offline_ids"]
+        for module in access_context["modules"]
+    )
+
+
+def support_agent_mentions_forbidden_module(
+    answer: str, access_context: Dict[str, Any]
+) -> bool:
+    """Keep generated text from naming modules outside this user's grants."""
+    allowed_ids = {int(item) for item in access_context["offline_ids"]}
+    normalized_answer = normalize_text(answer)
+    return any(
+        int(module["id"]) not in allowed_ids
+        and normalize_text(module.get("name")) in normalized_answer
+        for module in access_context["modules"]
+        if normalize_text(module.get("name"))
+    )
+
+
+def support_agent_answer_is_in_scope(
+    result: Dict[str, Any], question: str, access_context: Dict[str, Any]
+) -> bool:
+    """Check the agent's cited records and named modules before displaying text."""
+    answer = str(result.get("answer") or "").strip()
+    if not answer or support_agent_mentions_forbidden_module(answer, access_context):
+        return False
+    allowed_ids = {int(item) for item in access_context["offline_ids"]}
+
+    source_ids = result.get("source_ids") or []
+    if not isinstance(source_ids, list):
+        return False
+    if not source_ids:
+        return bool(
+            has_accounting_access(access_context)
+            and result.get("kind") == "general_accounting"
+            and not requires_product_evidence(question, answer)
+        )
+    if result.get("kind") != "grounded":
+        return False
+
+    try:
+        permitted_sources = {
+            f'faq:{row["id"]}': row.get("module_id")
+            for row in faq_vector_engine.load_faqs()
+        }
+        permitted_sources.update(
+            {
+                f'doc:{row["id"]}': row.get("module_id")
+                for row in faq_vector_engine._load_documents()
+            }
+        )
+        return all(
+            isinstance(source_id, str)
+            and source_id in permitted_sources
+            and permitted_sources[source_id] is not None
+            and int(permitted_sources[source_id]) in allowed_ids
+            for source_id in source_ids
+        )
+    except Exception:
+        app.logger.exception("Could not validate support agent sources")
+        return False
+
+
+def support_agent_clarification_is_in_scope(
+    result: Dict[str, Any], access_context: Dict[str, Any]
+) -> bool:
+    """Clarification has no citations, but still cannot name a denied module."""
+    answer = str(result.get("answer") or "").strip()
+    return bool(
+        answer
+        and result.get("kind") == "none"
+        and result.get("source_ids") == []
+        and not support_agent_mentions_forbidden_module(answer, access_context)
+    )
+
+
+def log_support_agent_outcome(
+    request_id: str, status: str, result=None,
+    input_tokens: int = 0, output_tokens: int = 0, cost_micro_usd: int = 0,
+) -> None:
+    """Log metering and outcome without the user's text, evidence or API key."""
+    source_ids = (result or {}).get("source_ids") or []
+    if not isinstance(source_ids, list):
+        source_ids = []
+    safe_ids = [
+        source_id
+        for source_id in source_ids
+        if isinstance(source_id, str)
+        and re.fullmatch(r"(?:faq|doc):\d+", source_id)
+    ]
+    app.logger.info(
+        "support_agent request_id=%s status=%s source_ids=%s "
+        "input_tokens=%d output_tokens=%d cost_micro_usd=%d",
+        request_id, status, safe_ids, input_tokens, output_tokens, cost_micro_usd,
+    )
+
+
+def run_metered_support_agent(question: str, access_context: Dict[str, Any]):
+    """Run one free agent request, settling its reservation before use."""
+    if os.getenv("FREE_ONLINE_AI_ENABLED", "0") != "1":
+        return None
+    request_id = str(uuid.uuid4())
+    if not access_context["offline_ids"]:
+        log_support_agent_outcome(request_id, "empty_scope")
+        return {"status": "unsupported", "answer": ""}
+    if len(question.encode("utf-8")) > MAX_QUESTION_BYTES:
+        log_support_agent_outcome(request_id, "input_too_long")
+        return {
+            "status": "clarify", "kind": "none", "source_ids": [],
+            "answer": "لطفاً سؤال را کوتاه‌تر بنویسید یا آن را به چند سؤال جدا تقسیم کنید.",
+        }
+    api_key = os.getenv("OPENAI_API_KEY", "").strip()
+    if not api_key:
+        log_support_agent_outcome(request_id, "not_configured")
+        return {"status": "unavailable", "answer": ""}
+
+    try:
+        reservation = free_online_quota.reserve(
+            user_id=int(session["user_id"]),
+            month_key=utc_now().strftime("%Y-%m"),
+            request_id=request_id,
+            monthly_user_limit=FREE_ONLINE_USER_CALLS_PER_MONTH,
+            monthly_budget_micro_usd=FREE_ONLINE_MONTHLY_BUDGET_MICRO_USD,
+            reservation_micro_usd=RESERVATION_MICRO_USD,
+        )
+    except Exception:
+        app.logger.exception("Support agent quota reservation failed")
+        log_support_agent_outcome(request_id, "quota_unavailable")
+        return {"status": "unavailable", "answer": ""}
+    if not reservation.get("allowed"):
+        if reservation.get("reason") in {
+            "user_limit_reached", "monthly_budget_exhausted"
+        }:
+            log_support_agent_outcome(request_id, "quota_exhausted")
+            return {"status": "quota_exhausted", "answer": ""}
+        log_support_agent_outcome(request_id, "quota_unavailable")
+        return {"status": "unavailable", "answer": ""}
+
+    try:
+        result = run_support_agent(
+            question,
+            api_key,
+            retriever=faq_vector_engine,
+            allowed_module_ids=sorted(access_context["offline_ids"]),
+            allow_general_accounting=has_accounting_access(access_context),
+        )
+        if not isinstance(result, dict):
+            raise ValueError("Invalid support agent result")
+        usage_missing = bool(result.get("usage_missing"))
+        actual_cost = (
+            RESERVATION_MICRO_USD
+            if usage_missing
+            else int(result.get("actual_micro_usd", RESERVATION_MICRO_USD))
+        )
+        if actual_cost < 0 or actual_cost > RESERVATION_MICRO_USD:
+            raise ValueError("Support agent cost exceeded reservation")
+        input_tokens = max(0, int(result.get("input_tokens") or 0))
+        output_tokens = max(0, int(result.get("output_tokens") or 0))
+    except Exception:
+        app.logger.exception("Metered support agent failed")
+        result = {"status": "unavailable", "answer": ""}
+        actual_cost = RESERVATION_MICRO_USD
+        input_tokens = output_tokens = 0
+
+    try:
+        settlement = free_online_quota.settle(
+            request_id, actual_cost, input_tokens, output_tokens
+        )
+    except Exception:
+        app.logger.exception("Support agent usage settlement failed")
+        log_support_agent_outcome(
+            request_id, "settlement_failed", result, input_tokens, output_tokens, actual_cost
+        )
+        return {"status": "unavailable", "answer": ""}
+    if not settlement.get("settled"):
+        app.logger.error("Support agent usage was not settled")
+        log_support_agent_outcome(
+            request_id, "settlement_failed", result, input_tokens, output_tokens, actual_cost
+        )
+        return {"status": "unavailable", "answer": ""}
+    status = str(result.get("status") or "unavailable")
+    if status not in {"answered", "clarify", "unsupported", "unavailable"}:
+        status = "unavailable"
+        result = {"status": "unavailable", "answer": ""}
+    log_support_agent_outcome(
+        request_id, status, result, input_tokens, output_tokens, actual_cost
+    )
+    return result
 
 
 @app.route("/ask", methods=["POST"])
@@ -2571,7 +3140,7 @@ def ask():
     ).strip()[:4000]
     max_clarification_rounds = max(
         1,
-        min(3, int(os.getenv("SUPPORT_CLARIFICATION_MAX_ROUNDS", "2"))),
+        min(2, int(os.getenv("SUPPORT_CLARIFICATION_MAX_ROUNDS", "2"))),
     )
 
     if not raw_question:
@@ -2580,15 +3149,132 @@ def ask():
             status_code=400
         )
 
+    access_context = get_chat_access_context(int(session.get("user_id") or 0))
+
+    # Browser-provided conversation state is only a hint. A greeting is not a
+    # technical answer to clarify, and a new standalone question must be
+    # searched on its own instead of being attached to the old answer.
+    previous_is_smalltalk = normalize_text(previous_question) in {
+        *NORMALIZED_GREETINGS,
+        *NORMALIZED_QUICK_REPLIES,
+    } or normalize_text(previous_answer) in {
+        normalize_text(GREETING_ANSWER),
+        *(normalize_text(reply) for reply in NORMALIZED_QUICK_REPLIES.values()),
+    }
+    if previous_is_smalltalk or (
+        previous_answer
+        and is_new_question_during_support_clarification(
+            raw_question, f"{previous_question}\n{previous_answer}"
+        )
+    ):
+        previous_question = ""
+        previous_answer = ""
+        awaiting_clarification_detail = False
+
+    # A clarification prompt must not trap the next independent FAQ question
+    # inside the previous conversation. Prefer an exact, permitted FAQ match
+    # for the new message before combining it with clarification context.
+    if support_clarification_round and support_clarification_context:
+        try:
+            exact_new_question = faq_vector_engine.find_exact_match(
+                raw_question,
+                allowed_module_ids=sorted(access_context["offline_ids"]),
+            )
+        except Exception:
+            app.logger.exception("Exact FAQ check for new question failed")
+            exact_new_question = None
+
+        if exact_new_question:
+            return json_response(
+                answers=[str(exact_new_question.get("content") or "").strip()],
+                matched_questions=[
+                    str(exact_new_question.get("title") or raw_question).strip()
+                ],
+                categories=[
+                    str(exact_new_question.get("category") or "پایگاه دانش").strip()
+                ],
+                sources=[
+                    {
+                        "title": exact_new_question.get("title") or raw_question,
+                        "category": exact_new_question.get("category") or "پایگاه دانش",
+                        "type": exact_new_question.get("source_type") or "faq",
+                    }
+                ],
+                answered_parts=[raw_question],
+            )
+
+        if support_clarification_context in {
+            "سامانه مؤدیان", "صورتحساب", "حسابداری", "انبار", "مدریک",
+        }:
+            faq_candidates = faq_candidates_for_topic_detail(
+                support_clarification_context,
+                raw_question,
+                access_context["offline_ids"],
+            )
+            if len(faq_candidates) == 1:
+                faq = faq_candidates[0]
+                return json_response(
+                    answers=[str(faq.get("answer") or "").strip()],
+                    matched_questions=[str(faq.get("question") or "").strip()],
+                    categories=[str(faq.get("category") or "پایگاه دانش").strip()],
+                    answered_parts=[raw_question],
+                )
+            if len(faq_candidates) > 1:
+                return json_response(
+                    answers=["چند سؤال مرتبط پیدا کردم؛ موردی را که منظورتان است انتخاب کنید."],
+                    categories=["سؤال‌های مرتبط"],
+                    suggestions=[
+                        str(faq.get("question") or "").strip()
+                        for faq in faq_candidates[:3]
+                    ],
+                )
+
+        # The wording may be a paraphrase rather than an exact FAQ title. If
+        # the new message has a complete grounded answer by itself, treat it
+        # as a new question and clear the old clarification state. Only a
+        # message that cannot stand on its own is appended to the old context.
+        try:
+            standalone_result = knowledge_answer_service.answer(
+                raw_question,
+                allowed_module_ids=sorted(access_context["offline_ids"]),
+            )
+        except Exception:
+            app.logger.exception("Standalone knowledge check failed")
+            standalone_result = None
+
+        if standalone_result and not (
+            standalone_result.get("unanswered_parts") or []
+        ):
+            return json_response(
+                answers=[standalone_result["answer"]],
+                matched_questions=standalone_result.get("matched_questions"),
+                categories=[
+                    standalone_result.get("category") or "پایگاه دانش"
+                ],
+                sources=standalone_result.get("sources"),
+                answered_parts=standalone_result.get("answered_parts"),
+                unanswered_parts=[],
+            )
+
+        if is_new_question_during_support_clarification(
+            raw_question, support_clarification_context
+        ):
+            support_clarification_round = 0
+            support_clarification_context = ""
+
     effective_question = raw_question
     if support_clarification_round and support_clarification_context:
-        effective_question = (
-            f"{support_clarification_context}\n"
-            f"توضیح تکمیلی کاربر: {raw_question}"
-        )
+        if support_clarification_context in {
+            "سامانه مؤدیان", "صورتحساب", "حسابداری", "انبار", "مدریک",
+        }:
+            effective_question = f"{support_clarification_context} {raw_question}"
+        else:
+            effective_question = (
+                f"{support_clarification_context}\n"
+                f"توضیح تکمیلی کاربر: {raw_question}"
+            )
     normalized_question = normalize_text(effective_question)
 
-    access_context = get_chat_access_context(int(session.get("user_id") or 0))
     requested_modules = detect_requested_modules(
         effective_question,
         access_context["modules"],
@@ -2746,6 +3432,8 @@ def ask():
         requested_ids = {int(module["id"]) for module in requested_modules}
         online_scope_ids = requested_ids or access_context["online_ids"]
         paid_ai_ready = bool(
+            PAID_AI_METERING_IMPLEMENTED
+            and
             os.getenv("AI_MODE", "offline").strip().lower()
             in {"auto", "online"}
             and os.getenv("AI_BILLING_READY", "0") == "1"
@@ -2780,7 +3468,11 @@ def ask():
         app.logger.exception("Grounded knowledge answer failed")
         knowledge_result = None
 
-    if not knowledge_result and credit_exhausted:
+    if (
+        not knowledge_result
+        and credit_exhausted
+        and os.getenv("FREE_ONLINE_AI_ENABLED", "0") != "1"
+    ):
         return json_response(
             answers=[
                 credit_exhausted_message(
@@ -2790,38 +3482,171 @@ def ask():
             categories=["اعتبار هوش مصنوعی"],
         )
 
+    # A broad workflow question needs a specific task before a model sees it.
+    if not knowledge_result and support_clarification_round == 0:
+        topic = broad_workflow_topic(raw_question)
+        if topic:
+            return json_response(
+                answers=[
+                    f"درباره {topic} دقیقاً چه کاری می‌خواهید انجام دهید؟ "
+                    "نام کار یا مشکلی را که می‌بینید بنویسید تا پاسخ مرتبط را پیدا کنم."
+                ],
+                categories=["نیازمند توضیح بیشتر"],
+                suggestions=broad_topic_faq_suggestions(
+                    topic, access_context["offline_ids"]
+                ),
+                support_clarification_round=1,
+                support_clarification_context=topic,
+            )
+
     if (
         not knowledge_result
+        and os.getenv("FREE_ONLINE_AI_ENABLED", "0") == "1"
         and message_type == "general_accounting"
         and route_confidence >= 0.70
+        and ai_engine.is_general_accounting_eligible(effective_question)
+        and not has_accounting_access(access_context)
     ):
+        return json_response(
+            answers=[build_module_access_denied_answer(["حسابداری"])],
+            categories=["محدودیت دسترسی ماژول"],
+            status_code=403,
+        )
+
+    unanswered_parts = (
+        list(knowledge_result.get("unanswered_parts") or [])
+        if knowledge_result else []
+    )
+    agent_result = None
+    if (
+        (not knowledge_result or unanswered_parts)
+        and access_context["offline_ids"]
+        and not is_likely_unreadable_message(raw_question)
+    ):
+        agent_question = (
+            "\n".join(unanswered_parts) if unanswered_parts else effective_question
+        )
+        agent_result = run_metered_support_agent(agent_question, access_context)
+        if agent_result and agent_result.get("status") == "answered":
+            if not support_agent_answer_is_in_scope(
+                agent_result, agent_question, access_context
+            ):
+                app.logger.warning("Support agent answer failed scope validation")
+                agent_result = {"status": "unsupported", "answer": ""}
+        elif agent_result and agent_result.get("status") == "clarify":
+            if not support_agent_clarification_is_in_scope(
+                agent_result, access_context
+            ):
+                app.logger.warning("Support agent clarification failed scope validation")
+                agent_result = {"status": "unsupported", "answer": ""}
+
+    if not knowledge_result and agent_result:
+        agent_status = agent_result.get("status")
+        if agent_status == "answered":
+            is_general = agent_result.get("kind") == "general_accounting"
+            return json_response(
+                answers=[str(agent_result["answer"]).strip()],
+                categories=[
+                    "دانش عمومی حسابداری" if is_general else "پاسخ هوشمند مدریک"
+                ],
+                answered_parts=[effective_question],
+            )
+        if agent_status == "clarify" and support_clarification_round < max_clarification_rounds:
+            return json_response(
+                answers=[str(agent_result.get("answer") or "لطفاً موضوع را دقیق‌تر توضیح دهید.")],
+                categories=["نیازمند توضیح بیشتر"],
+                preserve_context=True,
+                support_clarification_round=support_clarification_round + 1,
+                support_clarification_context=effective_question,
+            )
+        if agent_status == "quota_exhausted":
+            return json_response(
+                answers=[
+                    "سهمیه پاسخ آنلاین این ماه به پایان رسیده است.\n\n"
+                    + build_human_support_answer(raw_question)
+                ],
+                categories=["سهمیه هوش مصنوعی"],
+            )
+        if agent_status == "unavailable":
+            return json_response(
+                answers=[
+                    "پاسخ‌گویی آنلاین موقتاً در دسترس نیست.\n\n"
+                    + build_human_support_answer(raw_question)
+                ],
+                categories=["پاسخ‌گویی آنلاین در دسترس نیست"],
+            )
+        # A settled unsupported result is a real knowledge gap, not a hint to
+        # ask the same vague question again.
+        return ticket_fallback_response(effective_question, normalized_question)
+
+    if (
+        not knowledge_result
+        and os.getenv("FREE_ONLINE_AI_ENABLED", "0") != "1"
+        and message_type == "general_accounting"
+        and route_confidence >= 0.70
+        and ai_engine.is_general_accounting_eligible(effective_question)
+    ):
+        if not has_accounting_access(access_context):
+            return json_response(
+                answers=[build_module_access_denied_answer(["حسابداری"])],
+                categories=["محدودیت دسترسی ماژول"],
+                status_code=403,
+            )
         general_result = ai_engine.generate_general_accounting_reply(effective_question)
         if (
             general_result.get("answer")
             and float(general_result.get("confidence") or 0.0) >= 0.70
         ):
             return json_response(
-                answers=[
-                    "پاسخ عمومی حسابداری:\n\n"
-                    + general_result["answer"]
-                ],
+                answers=["پاسخ عمومی حسابداری:\n\n" + general_result["answer"]],
                 categories=["دانش عمومی حسابداری"],
             )
 
     if not knowledge_result:
+        if strict_knowledge_mode_enabled():
+            return ticket_fallback_response(
+                effective_question,
+                normalized_question,
+            )
+        if message_type == "unclear" or is_likely_unreadable_message(raw_question):
+            return ticket_fallback_response(
+                raw_question,
+                normalize_text(raw_question),
+            )
         if support_clarification_round >= max_clarification_rounds:
             return ticket_fallback_response(
                 effective_question,
                 normalized_question,
             )
-        return support_clarification_response(
+        if should_request_support_clarification(
             effective_question,
-            support_clarification_round,
-            access_context["offline_ids"],
+            message_type,
+            message_intent,
+        ):
+            return support_clarification_response(
+                effective_question,
+                support_clarification_round,
+                access_context["offline_ids"],
+            )
+        return ticket_fallback_response(
+            effective_question,
+            normalized_question,
         )
 
     answer_text = knowledge_result["answer"]
     unanswered_parts = knowledge_result.get("unanswered_parts") or []
+
+    if unanswered_parts and agent_result and agent_result.get("status") == "answered":
+        # Keep the approved FAQ answer and add only the independently reviewed
+        # answer to the missing parts. The agent reviews every requested part.
+        return json_response(
+            answers=[answer_text + "\n\n" + str(agent_result["answer"]).strip()],
+            matched_questions=knowledge_result.get("matched_questions"),
+            categories=[knowledge_result.get("category") or "پایگاه دانش"],
+            sources=knowledge_result.get("sources"),
+            answered_parts=(knowledge_result.get("answered_parts") or []) + unanswered_parts,
+            unanswered_parts=[],
+        )
 
     if unanswered_parts:
         missing_text = "\n".join(f"• {item}" for item in unanswered_parts)
@@ -2835,7 +3660,51 @@ def ask():
                 app.logger.exception("Failed to queue partial knowledge gap")
                 get_db().rollback()
 
-        if support_clarification_round >= max_clarification_rounds:
+        if agent_result and agent_result.get("status") in {
+            "quota_exhausted", "unavailable"
+        }:
+            notice = (
+                "سهمیه پاسخ آنلاین این ماه به پایان رسیده است."
+                if agent_result["status"] == "quota_exhausted"
+                else "پاسخ‌گویی آنلاین موقتاً در دسترس نیست."
+            )
+            return json_response(
+                answers=[answer_text + "\n\n" + notice + "\n\n" + build_human_support_answer(raw_question)],
+                matched_questions=knowledge_result.get("matched_questions"),
+                categories=[knowledge_result.get("category") or "پایگاه دانش"],
+                sources=knowledge_result.get("sources"),
+                answered_parts=knowledge_result.get("answered_parts"),
+                unanswered_parts=unanswered_parts,
+            )
+
+        if (
+            agent_result
+            and agent_result.get("status") == "clarify"
+            and support_clarification_round < max_clarification_rounds
+        ):
+            return json_response(
+                answers=[answer_text + "\n\n" + str(agent_result.get("answer") or "لطفاً موضوع را دقیق‌تر توضیح دهید.")],
+                matched_questions=knowledge_result.get("matched_questions"),
+                categories=[knowledge_result.get("category") or "پایگاه دانش"],
+                sources=knowledge_result.get("sources"),
+                answered_parts=knowledge_result.get("answered_parts"),
+                unanswered_parts=unanswered_parts,
+                preserve_context=True,
+                support_clarification_round=support_clarification_round + 1,
+                support_clarification_context=effective_question,
+            )
+
+        if (
+            strict_knowledge_mode_enabled()
+            or (agent_result and agent_result.get("status") == "unsupported")
+            or
+            support_clarification_round >= max_clarification_rounds
+            or not should_request_support_clarification(
+                effective_question,
+                message_type,
+                message_intent,
+            )
+        ):
             answer_text += (
                 "\n\nبرای بخش‌های زیر هنوز پاسخ قابل‌اعتمادی پیدا نکردم:\n"
                 f"{missing_text}\n\n"
@@ -3028,6 +3897,7 @@ def admin_faq():
         keywords_text = str(request.form.get("keywords_text", "")).strip()
         priority = str(request.form.get("priority", "medium")).strip() or "medium"
         source_unanswered_id = request.form.get("source_unanswered_id", "").strip()
+        source_alert_id = request.form.get("source_alert_id", type=int)
 
         if priority not in ["high", "medium", "low"]:
             priority = "medium"
@@ -3092,6 +3962,23 @@ def admin_faq():
                 },
             )
 
+        if source_alert_id:
+            alert = db_fetchone(
+                "SELECT source_question FROM dbo.chat_alerts WHERE id=:id AND alert_type=N'unanswered_question'",
+                {"id": source_alert_id},
+            )
+            if alert:
+                db_execute(
+                    "UPDATE dbo.chat_alerts SET status=N'resolved', resolved_at=:now WHERE id=:id",
+                    {"id": source_alert_id, "now": now},
+                )
+                db_execute(
+                    """UPDATE dbo.knowledge_candidates SET status=N'approved',
+                    reviewed_at=:now, reviewed_by=:user_id
+                    WHERE status=N'pending' AND normalized_question=:question""",
+                    {"now": now, "user_id": session.get("user_id"),
+                     "question": normalize_text(alert["source_question"])},
+                )
         db_commit()
         faq_vector_engine.invalidate_cache()
 
@@ -3106,7 +3993,15 @@ def admin_faq():
         return redirect(url_for("admin_faq"))
 
     source_unanswered_id = request.args.get("source_unanswered_id", type=int)
+    source_alert_id = request.args.get("source_alert_id", type=int)
     source_question = ""
+    if source_alert_id:
+        alert = db_fetchone(
+            "SELECT source_question FROM dbo.chat_alerts WHERE id=:id AND alert_type=N'unanswered_question'",
+            {"id": source_alert_id},
+        )
+        if alert:
+            source_question = alert["source_question"] or ""
 
     if source_unanswered_id:
         row = db_fetchone(
@@ -3158,6 +4053,7 @@ def admin_faq():
         faq_items=faq_items,
         faq_search_query=faq_search_query,
         source_unanswered_id=source_unanswered_id,
+        source_alert_id=source_alert_id,
         source_question=source_question,
     )
 
@@ -4726,7 +5622,7 @@ def admin_chat_alerts():
 
 if __name__ == "__main__":
     init_db()
-    debug_mode = os.getenv("FLASK_DEBUG", "1") == "1"
+    debug_mode = os.getenv("FLASK_DEBUG", "0") == "1"
     host = os.getenv("FLASK_HOST", "127.0.0.1")
     port = int(os.getenv("FLASK_PORT", "5001"))
 

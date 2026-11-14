@@ -939,6 +939,7 @@
                         method="post"
                         action="/admin/unanswered-question/{{ row.id }}/status"
                       >
+  <input type="hidden" name="_csrf_token" value="{{ csrf_token() }}">
                         <select class="status-select" name="status">
                           <option value="new" {% if row.status == "new" %}selected{% endif %}>جدید</option>
                           <option value="reviewed" {% if row.status == "reviewed" %}selected{% endif %}>بررسی شد</option>

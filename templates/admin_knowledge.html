@@ -86,6 +86,7 @@
     <section class="section">
       <h2>افزودن سند آموزشی تأییدشده</h2>
       <form method="post">
+  <input type="hidden" name="_csrf_token" value="{{ csrf_token() }}">
         <div class="form-grid">
           <div class="field">
             <label for="title">عنوان موضوع</label>
@@ -134,6 +135,7 @@
               <span class="badge">نیازمند بررسی</span>
             </div>
             <form method="post" action="{{ url_for('approve_knowledge_candidate', candidate_id=item.id) }}">
+  <input type="hidden" name="_csrf_token" value="{{ csrf_token() }}">
               <div class="form-grid">
                 <div class="field">
                   <label>عنوان نهایی</label>
@@ -154,6 +156,7 @@
             </form>
             <div class="candidate-actions">
               <form method="post" action="{{ url_for('reject_knowledge_candidate', candidate_id=item.id) }}">
+  <input type="hidden" name="_csrf_token" value="{{ csrf_token() }}">
                 <button class="btn danger" type="submit">رد کردن پیشنهاد</button>
               </form>
               <span class="meta">ثبت‌شده در {{ item.created_at }}</span>
@@ -182,6 +185,7 @@
             <div class="document-content">{{ item.content }}</div>
             <div class="document-actions">
               <form method="post" action="{{ url_for('toggle_knowledge_document', document_id=item.id) }}">
+  <input type="hidden" name="_csrf_token" value="{{ csrf_token() }}">
                 <button class="btn secondary" type="submit">
                   {{ 'غیرفعال کردن' if item.is_active else 'فعال کردن' }}
                 </button>
@@ -193,6 +197,7 @@
             <details>
               <summary>ویرایش این منبع</summary>
               <form method="post" action="{{ url_for('edit_knowledge_document', document_id=item.id) }}">
+  <input type="hidden" name="_csrf_token" value="{{ csrf_token() }}">
                 <div class="form-grid" style="margin-top:12px">
                   <div class="field">
                     <label>عنوان</label>

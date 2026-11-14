@@ -1,0 +1,9 @@
+{% if session.get('logged_in') %}
+<script
+  src="{{ url_for('static', filename='session_idle.js') }}"
+  data-timeout-seconds="{{ config.SESSION_IDLE_TIMEOUT_SECONDS }}"
+  data-user-id="{{ session.get('user_id') }}"
+  data-csrf-token="{{ csrf_token() }}"
+  defer
+></script>
+{% endif %}

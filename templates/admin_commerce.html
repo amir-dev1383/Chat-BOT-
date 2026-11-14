@@ -31,6 +31,7 @@
   <section class="section">
     <h2>ساخت بسته اشتراک</h2>
     <form class="grid" method="post" action="{{ url_for('create_credit_package') }}">
+  <input type="hidden" name="_csrf_token" value="{{ csrf_token() }}">
       <div class="field"><label>نام بسته</label><input name="name" required placeholder="مثلاً اشتراک یک‌ماهه"></div>
       <div class="field"><label>مدت اشتراک به ماه</label><input type="number" min="1" name="duration_months" required placeholder="1"></div>
       <div class="field"><label>تعداد توکن</label><input type="number" min="1" name="credit_amount" required placeholder="3000"></div>
@@ -48,7 +49,8 @@
       <div class="muted" style="margin-bottom:8px">{{ "{:,}".format(item.price_toman) }} تومان</div>
       <div class="muted">{{ item.duration_months }} ماه اشتراک<br>{{ "{:,}".format(item.credit_amount) }} توکن</div>
       {% if item.description %}<p class="muted">{{ item.description }}</p>{% endif %}
-      {% if session.get('role') == 'admin' %}<form method="post" action="{{ url_for('toggle_credit_package', package_id=item.id) }}"><button class="secondary" type="submit">{{ 'غیرفعال کردن' if item.is_active else 'فعال کردن' }}</button></form>{% endif %}
+      {% if session.get('role') == 'admin' %}<form method="post" action="{{ url_for('toggle_credit_package', package_id=item.id) }}">
+  <input type="hidden" name="_csrf_token" value="{{ csrf_token() }}"><button class="secondary" type="submit">{{ 'غیرفعال کردن' if item.is_active else 'فعال کردن' }}</button></form>{% endif %}
     </article>{% else %}<div class="muted">هنوز بسته‌ای ثبت نشده است.</div>{% endfor %}
   </div></section>
 

@@ -5,6 +5,7 @@ import time
 from contextlib import contextmanager
 from contextvars import ContextVar
 from typing import Any, Dict, List, Optional
+from urllib import request as urllib_request
 
 from dotenv import load_dotenv
 
@@ -20,7 +21,7 @@ class AIEngine:
 
     def __init__(self) -> None:
         self.response_model = os.getenv("OPENAI_RESPONSE_MODEL", "gpt-5.6-luna")
-        self.ollama_model = os.getenv("OLLAMA_MODEL", "gemma3:4b-it-q4_K_M")
+        self.ollama_model = os.getenv("OLLAMA_MODEL", "qwen3.5:4b")
         self.ollama_base_url = os.getenv(
             "OLLAMA_BASE_URL",
             "http://127.0.0.1:11434/v1",
@@ -36,6 +37,7 @@ class AIEngine:
         self.ollama_max_output_tokens = int(
             os.getenv("OLLAMA_MAX_OUTPUT_TOKENS", "800")
         )
+        self.ollama_num_ctx = int(os.getenv("OLLAMA_NUM_CTX", "2048"))
         self.retry_cooldown_seconds = int(
             os.getenv("OPENAI_RETRY_COOLDOWN_SECONDS", "60")
         )
@@ -151,29 +153,58 @@ class AIEngine:
 
     def _complete(self, prompt: str) -> str:
         provider = self.active_provider
+        if provider == "ollama":
+            return self._complete_ollama(prompt)
+
         client = self._get_client(provider)
         if client is None:
             return ""
-        model = self.response_model if provider == "openai" else self.ollama_model
-        request_prompt = prompt
-        if (
-            provider == "ollama"
-            and model.startswith("qwen3:")
-            and "instruct" not in model
-            and "thinking" not in model
-        ):
-            request_prompt = f"{prompt.rstrip()}\n\n/no_think"
+        model = self.response_model
         try:
-            request = {"model": model, "input": request_prompt}
-            if provider == "ollama":
-                request["max_output_tokens"] = self.ollama_max_output_tokens
-            response = client.responses.create(**request)
+            response = client.responses.create(model=model, input=prompt)
         except Exception:
             self._provider_unavailable_until[provider] = (
                 time.monotonic() + self.retry_cooldown_seconds
             )
             raise
         return str(response.output_text or "").strip()
+
+    def _complete_ollama(self, prompt: str) -> str:
+        """Use Ollama's native API so thinking can be disabled reliably."""
+        base_url = self.ollama_base_url
+        if base_url.endswith("/v1"):
+            base_url = base_url[:-3]
+        payload = json.dumps(
+            {
+                "model": self.ollama_model,
+                "prompt": prompt,
+                "stream": False,
+                "think": False,
+                "options": {
+                    "num_ctx": self.ollama_num_ctx,
+                    "num_predict": self.ollama_max_output_tokens,
+                    "temperature": 0.0,
+                },
+            }
+        ).encode("utf-8")
+        request = urllib_request.Request(
+            f"{base_url}/api/generate",
+            data=payload,
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        try:
+            with urllib_request.urlopen(
+                request,
+                timeout=self.ollama_timeout_seconds,
+            ) as response:
+                result = json.loads(response.read().decode("utf-8"))
+        except Exception:
+            self._provider_unavailable_until["ollama"] = (
+                time.monotonic() + self.retry_cooldown_seconds
+            )
+            raise
+        return str(result.get("response") or "").strip()
 
     def create_embeddings(self, texts: List[str]) -> List[Any]:
         clean_texts = [str(item or "").strip() for item in texts]
@@ -253,8 +284,8 @@ class AIEngine:
         if not self.enabled or not candidates:
             return fallback
         candidate_text = "\n".join(
-            f'{item.get("id", item.get("source_id"))}: '
-            f'{item.get("question", item.get("title", ""))}'
+            f'ID: {item.get("id", item.get("source_id"))} | '
+            f'QUESTION: {item.get("question", item.get("title", ""))}'
             for item in candidates
         )
         prompt = f"""
@@ -267,7 +298,15 @@ class AIEngine:
 
 - جواب فنی تولید نکن و مورد جدید نساز.
 - فقط یکی از IDهای داده‌شده را انتخاب کن.
-- اگر اطلاعات کافی نیست selected_id را null بگذار.
+- فقط معنی صریح سؤال کاربر را با متن QUESTION مقایسه کن؛ هدف تازه، نتیجه احتمالی یا راه مفیدتری برای کاربر حدس نزن.
+- موضوع اصلی، موجودیت، کار موردنظر و وضعیت سؤال باید با گزینه انتخابی یکی باشد.
+- شباهت کلمات عمومی مانند «ارسال»، «ثبت» و «چه باید کرد» به‌تنهایی کافی نیست.
+- «ارسال انجام نمی‌شود»، «رد شده»، «دوبار ارسال شده» و «دیر ارسال شده» وضعیت‌های متفاوت‌اند.
+- «نرفته/ارسال نشده/ارسال نمی‌شود» فقط با QUESTION مربوط به مشکل ارسال هم‌معنی است، نه با QUESTION مربوط به تشخیص ثبت‌شدن.
+- «چطور بفهمم ثبت شده؟» فقط با QUESTION مربوط به بررسی وضعیت ثبت هم‌معنی است، نه با مشکل ارسال.
+- وقتی خودِ مشکل دقیقاً یکی است، «راه‌حل چیست؟»، «چه کنم؟» و «چه مواردی را بررسی کنم؟» یک نیاز اطلاعاتی محسوب می‌شوند.
+- اگر سؤال درباره محصول یا موضوع دیگری است selected_id را null بگذار.
+- اگر ارتباط مستقیم و قابل دفاع نیست selected_id را null و confidence را صفر بگذار.
 
 فقط JSON برگردان:
 {{"selected_id":null,"confidence":0.0,"reason":"..."}}
@@ -328,6 +367,8 @@ class AIEngine:
 - بخش بدون شاهد را در unanswered_parts بگذار و حدس نزن.
 - used_source_ids فقط باید شامل SOURCE_IDهای بالا باشد.
 - شناسه‌های داخلی SOURCE_ID، faq و doc را هرگز داخل متن answer ننویس.
+- داخل answer از کاربر سؤال جدید یا سؤال تکمیلی نپرس؛ فقط به همان سؤال اصلی پاسخ بده.
+- متن سؤال‌های شواهد را به انتهای answer اضافه نکن.
 - اگر هیچ بخش قابل پاسخ نیست answer را خالی و confidence را صفر کن.
 
 فقط JSON برگردان:
@@ -377,13 +418,14 @@ class AIEngine:
 
 گفتن «قسمت ثبت سند را نفهمیدم» یا ادامه‌دادن درباره بخشی از پاسخ قبلی clarification_request است.
 شرح یک خطای جدید product_question است. درخواست توضیح مجدد support_request نیست.
+«حساب دریافتنی چیست؟» و «تفاوت دریافتنی و پرداختنی چیست؟» general_accounting هستند.
+«در مدریک حساب دریافتنی را از کدام منو ثبت کنم؟» product_question است.
 
 سؤال قبلی: {previous_question or "وجود ندارد"}
 پاسخ قبلی: {previous_answer or "وجود ندارد"}
 پیام جدید: {message}
 
-فقط JSON برگردان:
-{{"type":"product_question","confidence":0.0}}
+فقط یک JSON با کلیدهای type و confidence برگردان. type باید دقیقاً یکی از نوع‌های بالا باشد.
 """
         try:
             result = self._parse_json_object(self._complete(prompt)) or {}
@@ -406,6 +448,34 @@ class AIEngine:
             "confidence": self._safe_float(result.get("confidence")),
         }
 
+    @staticmethod
+    def is_general_accounting_eligible(question: str) -> bool:
+        """Exclude product procedures and time-sensitive rules before model use."""
+        normalized = str(question or "").strip().lower().replace("\u200c", " ")
+        if not normalized:
+            return False
+        ascii_digits = normalized.translate(
+            str.maketrans("۰۱۲۳۴۵۶۷۸۹٠١٢٣٤٥٦٧٨٩", "01234567890123456789")
+        )
+        if re.search(r"\b(?:13|14)\d{2}\b", ascii_digits):
+            return False
+        blocked_topics = (
+            "مدریک", "نرم افزار", "نرم‌افزار", "سامانه", "مودیان",
+            "برنامه", "سیستم", "ماژول", "منو", "دکمه", "پنل", "خطا",
+            "ارور", "مالیات", "بخشنامه", "قانون", "نرخ", "مهلت",
+            "صورتحساب الکترونیکی",
+        )
+        if any(topic in normalized for topic in blocked_topics):
+            return False
+        stable_concepts = (
+            "حسابداری", "حساب دریافتنی", "حساب پرداختنی",
+            "دریافتنی", "پرداختنی", "دارایی",
+            "بدهی", "سرمایه", "درآمد", "هزینه", "سود", "زیان",
+            "بدهکار", "بستانکار", "ترازنامه", "استهلاک", "صورت مالی",
+            "صورت سود", "ذخیره", "پیش پرداخت", "پیش دریافت",
+        )
+        return any(concept in normalized for concept in stable_concepts)
+
     def generate_general_accounting_reply(self, question: str) -> Dict[str, Any]:
         """Answer stable accounting concepts without inventing Medrik behavior."""
         fallback = {"answer": "", "confidence": 0.0}
@@ -414,19 +484,7 @@ class AIEngine:
             default=False,
         ):
             return fallback
-        normalized_question = str(question or "").strip().lower()
-        product_markers = (
-            "مدریک",
-            "نرم افزار",
-            "نرم‌افزار",
-            "سامانه",
-            "از کدام منو",
-            "کدام منو",
-            "کدام دکمه",
-            "ماژول",
-            "خطا",
-        )
-        if any(marker in normalized_question for marker in product_markers):
+        if not self.is_general_accounting_eligible(question):
             return fallback
         prompt = f"""
 تو یک مدرس ارشد حسابداری هستی. فقط یک مفهوم عمومی و پایدار حسابداری را به فارسی ساده و دقیق توضیح بده.
@@ -460,10 +518,24 @@ class AIEngine:
         previous_question: str,
         previous_answer: str,
     ) -> str:
+        normalized_message = str(message or "").strip().casefold().rstrip("؟?!.")
+        if normalized_message in {
+            "چطوری",
+            "چجوری",
+            "چطور",
+            "چگونه",
+            "یعنی چی",
+            "منظورت چیه",
+        }:
+            return (
+                "دقیقاً کدام بخش از پاسخ قبلی را می‌خواهید مرحله‌به‌مرحله "
+                "توضیح بدهم؟ نام همان مرحله یا عبارت را بنویسید."
+            )
+
         if not self.enabled:
             return (
-                f"حتماً. منظور پاسخ قبلی این بود:\n\n{previous_answer}\n\n"
-                "دقیقاً کدام مرحله هنوز نامفهوم است؟"
+                "برای توضیح دقیق‌تر، لطفاً نام بخش یا مرحله‌ای را که "
+                "نامفهوم بوده بنویسید."
             )
         prompt = f"""
 تو دستیار پشتیبانی مدریک هستی. کاربر توضیح ساده‌ترِ پاسخ قبلی را می‌خواهد.
@@ -474,15 +546,17 @@ class AIEngine:
 - فقط همان پاسخ و بخش مورد اشاره کاربر را ساده و مرحله‌ای توضیح بده.
 - اطلاعات جدید تولید نکن و چیزی حدس نزن.
 - لینک، شماره، مسیر منو و عددهای مهم را تغییر نده.
-- در پایان بپرس کدام بخش هنوز نامفهوم است.
+- اگر جزئیات در پاسخ قبلی وجود ندارد، صریح بگو اطلاعات بیشتری در پاسخ قبلی نیست.
+- فهرست یا مرحله جدید نساز؛ حداکثر سه جمله کوتاه بنویس.
+- در پایان بپرس آیا همان بخش روشن شد.
 """
         try:
             reply = self._complete(prompt)
         except Exception:
             reply = ""
         return reply or (
-            f"حتماً. منظور پاسخ قبلی این بود:\n\n{previous_answer}\n\n"
-            "دقیقاً کدام مرحله هنوز نامفهوم است؟"
+            "برای توضیح دقیق‌تر، لطفاً نام بخش یا مرحله‌ای را که "
+            "نامفهوم بوده بنویسید."
         )
 
     def generate_support_clarifying_question(
@@ -491,9 +565,23 @@ class AIEngine:
         candidate_titles: Optional[List[str]] = None,
         clarification_round: int = 1,
     ) -> str:
-        """Ask for one useful detail without inventing a product answer."""
+        """Ask one deterministic detail without letting the model change topic."""
         normalized = str(question or "").strip().casefold()
-        if "خطا" in normalized:
+        broad_medrik_phrases = (
+            "درباره مدریک",
+            "در رابطه با مدریک",
+            "مدریک چیا میدونی",
+            "مدریک چی میدونی",
+            "مدریک چه میدانی",
+            "مدریک چه می دانی",
+            "معرفی مدریک",
+        )
+        if any(phrase in normalized for phrase in broad_medrik_phrases):
+            fallback = (
+                "دقیقاً درباره کدام بخش یا قابلیت مدریک اطلاعات می‌خواهید؟ "
+                "نام بخش یا کاری را که می‌خواهید انجام دهید بنویسید."
+            )
+        elif "خطا" in normalized:
             fallback = (
                 "لطفاً نام ماژول و متن دقیق خطایی را که می‌بینید بنویسید؛ "
                 "همچنین بگویید خطا بعد از انجام کدام مرحله نمایش داده می‌شود."
@@ -509,62 +597,17 @@ class AIEngine:
                     "برنامه اصلاً اجرا نمی‌شود یا بعد از ورود متوقف می‌شود؟ "
                     "اگر پیام خطایی نمایش داده می‌شود، متن دقیق آن را هم بنویسید."
                 )
+        elif "ثبت سند" in normalized:
+            fallback = (
+                "هنگام ثبت سند دقیقاً در کدام مرحله متوقف می‌شوید؟ "
+                "اگر ذخیره انجام نمی‌شود یا خطایی می‌بینید، همان نتیجه را بنویسید."
+            )
         else:
             fallback = (
-                "لطفاً نام ماژول، کاری که می‌خواهید انجام دهید و نتیجه‌ای را "
-                "که الان می‌بینید بنویسید."
+                "دقیقاً بعد از انجام کدام مرحله مشکل رخ می‌دهد؟ "
+                "اگر پیام خطایی می‌بینید، متن کامل آن را هم بنویسید."
             )
-
-        if not self.enabled:
-            return fallback
-
-        candidates = "\n".join(
-            f"- {str(title).strip()}"
-            for title in (candidate_titles or [])[:3]
-            if str(title or "").strip()
-        ) or "مورد نزدیک قابل‌اعتمادی پیدا نشد"
-        prompt = f"""
-تو دستیار پشتیبانی مدریک هستی. هنوز اطلاعات کافی برای پاسخ قطعی وجود ندارد.
-
-پیام و توضیحات فعلی کاربر:
-{question}
-
-FAQهای نزدیک احتمالی:
-{candidates}
-
-مرحله روشن‌سازی: {clarification_round}
-
-- فقط یک سؤال کوتاه و مشخص بپرس که پاسخ کاربر بتواند موضوع را به FAQ درست وصل کند.
-- در اولویت نام ماژول، کاری که کاربر انجام می‌دهد، مرحله بروز مشکل و متن دقیق خطا را بپرس.
-- برنامه از قبل مشخص است و نرم‌افزار مدریک است؛ نام، مدل یا نسخه برنامه را نپرس.
-- جزئیاتی را که کاربر در پیام‌های فعلی گفته دوباره نپرس؛ سؤال این مرحله باید اطلاعات جدید بگیرد.
-- پاسخ فنی، مسیر منو یا راه‌حل نساز.
-- تیکت پیشنهاد نده.
-- چند سؤال پراکنده نپرس؛ یک پیام طبیعی و کوتاه بنویس.
-"""
-        try:
-            reply = self._complete(prompt)
-        except Exception:
-            reply = ""
-        invalid_phrases = (
-            "مدل دقیق برنامه",
-            "مدل برنامه",
-            "نام برنامه",
-            "چه برنامه ای",
-            "چه برنامه‌ای",
-        )
-        if any(phrase in reply.casefold() for phrase in invalid_phrases):
-            reply = ""
-        if (
-            clarification_round >= 2
-            and "صفحه سفید" in normalized
-            and any(
-                phrase in reply.casefold()
-                for phrase in ("چه اتفاقی", "صفحه سفید به چه معناست")
-            )
-        ):
-            reply = ""
-        return reply or fallback
+        return fallback
 
     def generate_smalltalk_reply(self, message: str) -> str:
         if not self.enabled:
@@ -606,6 +649,32 @@ FAQهای نزدیک احتمالی:
         return result
 
     @staticmethod
+    def _is_context_dependent_fragment(value: str) -> bool:
+        tokens = set(re.findall(r"[\wآ-ی]+", str(value or "").casefold()))
+        if not tokens:
+            return True
+        generic_tokens = {
+            "راه",
+            "حل",
+            "راهکار",
+            "چیست",
+            "چیه",
+            "چطور",
+            "چگونه",
+            "چجوری",
+            "چه",
+            "باید",
+            "کرد",
+            "کنم",
+            "کنیم",
+            "است",
+            "میشه",
+            "می‌شود",
+            "شود",
+        }
+        return not (tokens - generic_tokens)
+
+    @staticmethod
     def _empty_composition(subquestions: List[str]) -> Dict[str, Any]:
         return {
             "answer": "",
@@ -630,6 +699,13 @@ FAQهای نزدیک احتمالی:
             ),
             max_parts,
         )
+        merged_parts: List[str] = []
+        for part in explicit_parts:
+            if merged_parts and cls._is_context_dependent_fragment(part):
+                merged_parts[-1] = f"{merged_parts[-1]}؛ {part}"
+            else:
+                merged_parts.append(part)
+        explicit_parts = merged_parts
         if len(explicit_parts) > 1:
             return explicit_parts
 
@@ -779,17 +855,26 @@ FAQهای نزدیک احتمالی:
             "کدوم قسمت",
         )
         smalltalk_words = ("سلام", "خداحافظ", "ممنون", "مرسی", "تشکر")
-        if any(word in normalized for word in support_words):
+        capability_question = bool(re.search(r"پشتیبانی\s+می\s*کن", normalized.replace("\u200c", " ")))
+        explicit_support = any(word in normalized for word in ("تیکت", "کارشناس", "زنگ", "تماس"))
+        if any(word in normalized for word in support_words) and not (
+            capability_question and not explicit_support
+        ):
             message_type = "support_request"
         elif previous_answer and any(word in normalized for word in clarification_words):
             message_type = "clarification_request"
         elif any(word in normalized for word in smalltalk_words) and len(normalized.split()) <= 8:
             message_type = "smalltalk"
+        elif AIEngine.is_general_accounting_eligible(message):
+            message_type = "general_accounting"
         elif len(normalized) < 3:
             message_type = "unclear"
         else:
             message_type = "product_question"
-        return {"type": message_type, "confidence": 0.55}
+        return {
+            "type": message_type,
+            "confidence": 0.75 if message_type == "general_accounting" else 0.55,
+        }
 
 
 ai_engine = AIEngine()

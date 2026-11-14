@@ -320,7 +320,9 @@
       <h2><h2>افزودن پاسخ دانشی جدید</h2></h2>
 
       <form method="post" action="/admin/faq">
+  <input type="hidden" name="_csrf_token" value="{{ csrf_token() }}">
         <input type="hidden" name="source_unanswered_id" value="{{ source_unanswered_id or '' }}">
+        <input type="hidden" name="source_alert_id" value="{{ source_alert_id or '' }}">
 
         <div class="form-grid">
           <div class="field full">
@@ -402,6 +404,7 @@
               </div>
 
               <form class="edit-form" method="post" action="/admin/faq/{{ item.id }}/edit">
+  <input type="hidden" name="_csrf_token" value="{{ csrf_token() }}">
                 <div class="form-grid">
                   <div class="field full">
                     <label>سؤال</label>
@@ -439,6 +442,7 @@
               </form>
 
               <form method="post" action="/admin/faq/{{ item.id }}/toggle">
+  <input type="hidden" name="_csrf_token" value="{{ csrf_token() }}">
                 <div class="row-actions">
                   {% if item.is_active %}
                     <button class="btn-danger" type="submit">غیرفعال‌سازی</button>
